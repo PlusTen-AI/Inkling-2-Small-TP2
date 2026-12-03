@@ -1,0 +1,32 @@
+Inkling-2-Small-TP2 (the Plus engine for Inkling-2-Small)
+Copyright 2026 PlusTen-AI
+
+Licensed under the Apache License, Version 2.0 (LICENSE).
+
+This product includes code ported from or written after:
+  vLLM (https://github.com/vllm-project/vllm @ 71c75dbd), Apache License 2.0, Copyright contributors to the vLLM
+    project — the Inkling-2 chat renderer render_inkling2_messages (server/proto/inkling_encoding.py, ported from
+    vllm/renderers/inkling_encoding.py), the reply's block grammar (server/chat_model.py Parser, written after
+    vllm/parser/inkling.py) and the Inkling-2 image processor (server/media.py and the comparison functions in
+    engine/tests/media_check.py, ported from vllm/models/inkling2/processing.py).
+  ExLlamaV3 (https://github.com/turboderp-org/exllamav3, v1.4.2 @ 5f3c537 and dev @ 2d79ab5), MIT License, Copyright
+    (c) 2025 Turboderp — the EXL3 format and its decode, mcg codebook included: tools/ref/exl3_ref.py,
+    engine/src/kernels/expert/fmt_exl3.cuh (each file says so).
+  TensorFold (https://github.com/ashhart/TensorFold @ 73acccd), Apache-2.0 — the Hadamard rotation and the lane form of
+    engine/src/kernels/expert/fmt_exl3.cuh (the file says so).
+  DeepSeekV4.1-Flash-Pico, MIT License, Copyright (c) 2026 Andy Shu — the host NUMA-node pinned regions of the RDMA
+    zero-copy puts (engine/src/kernels/comm/rdma_ar.cu zc_alloc), the ring transport of more than two nodes
+    (engine/src/kernels/comm/ring.{h,cu}: its all-exchange with neighbour relays, buffer sets and flow control —
+    written anew), and the design of copy drafts (server/copy_draft.py; the design only, no code). The paced L2
+    prefetch of engine/src/kernels/misc/p350_l2pf.cuh follows Pico's and TensorFold's measurement on GB10 (the
+    finding, no code).
+
+The model's math (docs/model.md) and the reference forwards (tools/ref/ink2_ref.py, tools/ref/dspark_ref.py) are
+written from vLLM @ 71c75dbd (vllm/models/inkling2, vllm/renderers, vllm/parser, vllm/v1/worker/gpu/spec_decode),
+cross-checked with transformers @ f59525f7 (models/inkling2) and SGLang @ 83fd94e4 (all Apache-2.0); the EXL3 format
+follows exllamav3 v1.4.2 @ 5f3c537 (MIT).
+
+Not part of this repository (fetched by ./start.sh download, each under its own license):
+  the model weights — thinkingmachines/Inkling-2-Small @ 885d78b (Apache-2.0), with its routed experts quantized to
+    EXL3 by Mia's AI Lab as Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw @ d67aa25 (every other tensor and the DSpark
+    drafter mtp.safetensors the original's).

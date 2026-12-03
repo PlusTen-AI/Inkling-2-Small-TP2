@@ -1,0 +1,22 @@
+# plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
+# A new model: fill these in, write patches.def's entries as <env>_PATCH(…), docker/Dockerfile's names by hand (its
+# sha256 is the deployed image tag).
+short = "ink2"                      # C++ namespace, metric prefix ink2_, extension and temp names
+env = "INK2"                        # environment INK2_<SECTION>_<KEY>, INK2_PATCHES, …; patches.def entries INK2_PATCH(…)
+project = "inkling-2-small"         # docker label project=…, the nodes' work folder
+served = "thinkingmachines/Inkling-2-Small"  # the official Hugging Face name served in the API
+ckpt = "Inkling-2-Small-EXL3-2.55bpw-g28"  # the checkpoint folder (/models/<ckpt> in the containers): Mia EXL3 experts
+image = "ink2-plus"                 # image name: ink2-plus:dev (development), :<Dockerfile sha256[:8]> (deployed)
+container = "ink2-tp2-plus"         # the server's container (the development server: ink2-tp2-plus-dev)
+# stem = "xx"                       # optional (default short): owned_by <stem>-engine, .<stem>-download, <stem>-… tool names
+
+# the plus tree only (tools/export.sh; not read by the engine): the common layer's revision this model is exported
+# with — a plus commit or tag; "" = the tree's current common/ (a living engine)
+common = ""
+# model files that replace a common file of the same path (each one a reason; empty when the model uses common/ as is)
+overrides = [
+]
+# optional: common sources this engine has but does not compile (engine/tests/ext.py, CMakeLists), e.g. a frame part the
+# model's own step assembly replaces — build_skip = [ "engine/src/core/<file>.cc", … ]
