@@ -9,8 +9,10 @@ The served checkpoint is Mia's AI Lab's EXL3 quantization of Inkling-2-Small
 every other tensor the original's bytes. The engine runs the experts as stored. **One step below the checkpoint is
 this engine's own:** on every step the attention projections and the unembed read an INT8 group-32 copy of their
 bf16 weights, made at load (no bf16 copy is kept). It is a setting (`[model] int8`, on by default; `false` = bf16 everywhere), not a
-patch; the bf16 implementation always stays. The KV cache is FP8 E4M3 with unit scale, vLLM's option for this model
-(`[model] kv_fp8`, on by default; the official default is bf16).
+patch; the bf16 implementation always stays. **The KV cache is the second:** by default (`[model] kv_dtype = "int4"`)
+the 8 full layers' cached K and V are Hadamard-rotated INT4 (below), the 40 local layers' rings FP8 E4M3 with unit
+scale (vLLM's option for this model); `kv_dtype = "fp8"` is FP8 everywhere, `"bf16"` bf16 everywhere (the official
+default).
 
 | tensors | stored | how they run |
 |---|---|---|
@@ -19,9 +21,9 @@ patch; the bf16 implementation always stays. The KV cache is FP8 E4M3 with unit 
 | unembed | bf16 (fp32 output) | the INT8 copy on every step (a prompt step's logit rows are few), fp32 logits, `30 · tanh(z / 30)`, padded ids ≥ 200,058 never sampled; bf16 with `int8 = false` |
 | `attn_sink_proj`, router, the full layers' dynamic conv taps, `rel_logits_proj` | bf16 | `kernels/linear` / `kernels/moe` / `kernels/attn` as stored; the router's logits in fp32 (exact products) |
 | block-residual queries, router bias | fp32 | `kernels/mix` (one fixed order a row), `kernels/moe` |
-| K / V cache | FP8 E4M3, unit scale (RNE saturating from fp32), or bf16 | `kernels/attn`: read back exactly to bf16 for the q·k MMA, fp32 scores, relative bias and softmax with the sink column, P bf16 into the P·V MMA |
+| K / V cache | full layers (`kv_dtype` int4): Hadamard-rotated INT4 (format below); local layers and `kv_dtype` fp8: FP8 E4M3, unit scale (RNE saturating from fp32); or bf16 | `kernels/attn`: FP8 read back exactly to bf16, INT4 as bf16(code · scale), for the q·k MMA; fp32 scores, relative bias and softmax with the sink column, P bf16 into the P·V MMA |
 | norms, short convolutions, embedding | bf16 | `kernels/mix`: fp32 chains in vLLM's order, one rounding where vLLM rounds |
-| DSpark drafter linears, its folded head | bf16 | INT8 group-32 copies on every step, whatever `[model] int8` says; its base logits through the unembed's INT8 copy (draft precision is free: the drafts change, the output does not); draft KV bf16 |
+| DSpark drafter linears, its folded head | bf16 | INT8 group-32 copies on every step, whatever `[model] int8` says; its base logits through the unembed's INT8 copy (draft precision is free: the drafts change, the output does not); draft KV: its full layer's rows in FP8 E4M3 (unit scale, RNE saturating from fp32, read back exactly; bf16 when `kv_dtype` is bf16), its 4 local rings bf16 |
 | vision tower `model.visual.*` (422 tensors) | bf16 | as stored, split over the ranks ([Images](#images)); the INT8 exception does not reach it |
 
 Every kernel is deterministic and batch-invariant: a row's result is the same chain of operations whatever M is or
@@ -60,11 +62,25 @@ Every all-reduce of bf16 partials is the fp32 sum of the ranks in rank order, ro
 NCCL bf16 all-reduce for two ranks). Collectives a layer: 2; over P001's dual-rail RDMA (NCCL with the patch off — the
 same sums).
 
+**INT4 KV** (`kv_dtype` int4, the full layers only; `kernels/attn/attn.h` "INT4"). Per KV head vector x (128, fp32,
+after the K clip / V norm) the prologue stores y = H·x, H the 128-point Sylvester Hadamard / √128 (orthonormal and
+self-inverse; the butterfly's stages over index bits 0 … 6 in that order: 2 inside a lane, 5 across the warp's lanes,
+then × fp32(128^-½)), as symmetric INT4 in 4 groups of 32: `scale = fp16(amax / 7)` (RN), `code = clamp(rint(y /
+scale), −7, 7)`, 64 B of codes + 4 fp16 scales = 72 B a head vector. A row (a token, a rank): K codes [4 heads][64 B] ‖
+V codes [4][64 B] ‖ scales [4 heads][K 4 ‖ V 4] = 576 B a layer (FP8: 1 KiB). The attention reads `bf16(code · scale)`
+into the same bf16 tiles the FP8 rows convert to, in the rotated space: the query is `bf16(H · q)` (once a row, in
+the prologue; `Hq · Hk = q · k`), and a row's `Σ bf16(p) · (Hv)` is multiplied by H once (prefill: the core's out
+step; decode / verify: the fold, after the chunks' sum) before `/ l`, the gate and the sink. No sink or recent-window
+exceptions. The reference forward has the same rounding (`tools/ref/ink2_ref.py --kv-int4`: the codes and scales
+bit-equal to the engine's store).
+
 Memory per rank: ~97.8 GiB of weights (the experts' halves 87.4; the attention projections in INT8; the
 unembed half in INT8; the drafter in INT8; the vision tower's half in bf16, 0.31). Growing caches per token on one
-rank: 8 KiB (8 full layers × 4 KV heads × 128 × K, V in FP8) + 2 KiB (the drafter's full layer, bf16). Fixed per
-slot: the 40 local layers' rings of 1,024 + 64 rows, the short convolutions' input rings (3 + 64 + 1 rows of K / V
-projections, attention output and MoE output, every layer) and the drafter's 4 local rings of 1,088 rows.
+rank at `kv_dtype` int4: 4.5 KiB (8 full layers × 576 B) + 1 KiB (the drafter's full layer, 4 KV heads × 128 × K, V in
+FP8) = 5.5 KiB — a 1,048,576-token request takes 5.5 GiB of the pool (fp8: 8 + 1 KiB, 9 GiB; bf16: 16 + 2 KiB). Fixed per
+slot: the 40 local layers' rings of 1,024 + 64 rows (FP8, 1 KiB a row; bf16 2 KiB), the short convolutions' input rings
+(3 + 64 + 1 rows of K / V projections, attention output and MoE output, every layer) and the drafter's 4 local rings of
+1,088 rows. The pool, its admission and the prefix checkpoints count rows by these sizes (`Caches` kinds of row bytes).
 
 ## The two ranks and the server
 
@@ -199,7 +215,7 @@ Image parts are served end to end as vLLM @ `71c75dbd` serves them (the model ma
 
 | family | what |
 |---|---|
-| `attn` | the attention prologue (K / V short convs — static on local layers, dynamic taps on full layers —, K L2 clip, V norm, the cache write in FP8 or bf16, q / r clip, the full layers' log τ) and core (q·k with the relative bias within 1,024, the window or full causal range, softmax with the sink column, P·V, the sigmoid gate), decode-kind partials folded in a fixed order |
+| `attn` | the attention prologue (K / V short convs — static on local layers, dynamic taps on full layers —, K L2 clip, V norm, the cache write in INT4 (full layers, with the rotated query), FP8 or bf16, q / r clip, the full layers' log τ) and core (q·k with the relative bias within 1,024, the window or full causal range, softmax with the sink column, P·V, the sigmoid gate), decode-kind partials folded in a fixed order |
 | `moe` | router + top-8 (sigmoid + bias, ties to the lower expert, weights × 8), EXL3 experts by intermediate half (mcg decode, shared gate / up rotation, the softcapped SwiGLU epilogue), slot-order combine |
 | `mix` | everything between a sublayer's all-reduce and the next GEMM input in one launch: the hidden-stream short conv, the block partial, the block attention residual mixes, the next sublayer's RMSNorm; the embedding and the output mix |
 | `dspark` | the DFlare tap mixes, context K / V, block attention, the Markov head's step with its draw and q rows |
@@ -221,8 +237,8 @@ decode, multi-row and mixed-slot steps, drafts and verify rows, copy rounds, che
 off against on). Patches that change only the drafts or how many are verified keep the output distribution; their
 drafts differ by design. A prefill kernel under the prefill rule passes the reference gate instead. Patch numbers
 are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s):
-shared patches keep theirs, the model's own take the next free number of their range. The INT8 copies and the FP8 KV
-are settings, not patches: they change the arithmetic on purpose.
+shared patches keep theirs, the model's own take the next free number of their range. The INT8 copies and the KV
+format (`kv_dtype`) are settings, not patches: they change the arithmetic on purpose.
 
 ## Communication (`engine/src/core/comm.*`, `engine/src/kernels/comm`)
 

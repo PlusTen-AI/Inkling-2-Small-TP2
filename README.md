@@ -25,7 +25,7 @@ checkpoint is taken on purpose and can be switched off: the attention projection
 
 ```
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ Inkling-2-Small on 2x DGX Spark · 131K-token context             │            plus 1.0.0 │
+│ Inkling-2-Small on 2x DGX Spark · 131K-token context             │            plus 1.1.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
 │ one agent writing                                                │            50.6 tok/s │
 │   code · JSON · counting                                         │   70 · 67 · 135 tok/s │
@@ -34,9 +34,9 @@ checkpoint is taken on purpose and can be switched off: the attention projection
 │ reading a 128K prompt                                            │    2,055 tok/s · 63 s │
 │ an agent's next turn after a tool result                         │  7.4 s to first token │
 │ rewriting a file with one edit (copy drafts)                     │             196 tok/s │
-│ context a request · in the shared KV pool (6 GiB kept free)      │    1,048,576 · ~1.15M │
+│ context a request · in the shared KV pool (6 GiB kept free)      │     1,048,576 · ~2.0M │
 └──────────────────────────────────────────────────────────────────┴───────────────────────┘
-  server/bench_lite.py · effort high · default sampling (T 1.0, top_p 1) · seed 1 · INT8 and FP8 KV on
+  server/bench_lite.py · effort high · default sampling (T 1.0, top_p 1) · seed 1 · INT8 and FP8 KV on (engine 1.0.0)
 ```
 
 ```sh
@@ -49,7 +49,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.0.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
+**Engine: Plus 1.1.0** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
 model. It serves [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)
 (`885d78b`) as quantized by Mia's AI Lab
 ([`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw),
@@ -62,8 +62,10 @@ ranks), text out.
   stored bf16 / fp32. **The exception:** on every step the attention projections (`wq_du`, `wr_du`, `gate_attn`,
   `wk_dv`, `wv_dv`, `wo_ud`) and the unembed read an INT8 group-32 copy made at load — below the checkpoint's bf16
   (prompt rows through a tiled INT8 GEMM with decode's per-row bits; no bf16 copy kept). It is a setting, on by default:
-  `[model] int8 = false` runs everything as stored. The KV cache is FP8 E4M3 (vLLM's option for this model;
-  `[model] kv_fp8`, on by default). Speculative decoding keeps the output distribution: greedy requests get plain
+  `[model] int8 = false` runs everything as stored. **A second exception:** the 8 full-attention layers' K/V cache is
+  Hadamard-rotated INT4 (groups of 32, fp16 scales; `[model] kv_dtype = "int4"`, the default) — below vLLM's FP8 /
+  bf16 options, measured against FP8 on the reference: mean KL ~0.018, greedy identical; `kv_dtype = "fp8"` or
+  `"bf16"` runs vLLM's own formats. Speculative decoding keeps the output distribution: greedy requests get plain
   decoding's tokens, sampled ones the same distribution.
 - **Deterministic and batch-invariant.** A row's result is the same chain of operations whatever else is in the step,
   so decoding, verify rounds and cache reuse give the same bits for the same token.
@@ -160,7 +162,7 @@ the model kept):
 Prefill (cold prompts, read one at a time):
 
 - 131K tokens: 63.5 s to the first token (2,055 tok/s).
-- 999K tokens (the 1M needle check, 2026-12-03): 1,188 s (841 tok/s).
+- 999K tokens (the 1M needle check, 2026-12-04, engine 1.1.0, all three facts found): 1,176 s (849 tok/s).
 - Prompts are read one at a time in 8,192-row chunks; requests that are decoding run a round between chunks.
 - A conversation that continues at 130K tokens with 10,928 new ones (92 % of the prompt reused) gets its first token
   in 7.4 s.
@@ -251,9 +253,9 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 
 ## Memory and the KV pool
 
-- The caches grow by 10 KiB a token on each node: the 8 full-attention layers' K and V of the node's 4 KV heads in FP8
-  (8 KiB; 16 KiB with `kv_fp8 = false`) and the drafter's one full layer in bf16 (2 KiB). A 1M-token request is ~10 GiB
-  a node. Fixed per slot: the 40 local layers' rings (the 1,024-token window plus the verify rows), the short
+- The caches grow by 5.5 KiB a token on each node: the 8 full-attention layers' K and V of the node's 4 KV heads in
+  Hadamard-rotated INT4 (4.5 KiB; `kv_dtype = "fp8"` 8 KiB, `"bf16"` 16 KiB) and the drafter's one full layer in FP8
+  (1 KiB; bf16 with `kv_dtype = "bf16"`). A 1M-token request is ~5.5 GiB a node. Fixed per slot: the 40 local layers' rings (the 1,024-token window plus the verify rows), the short
   convolutions' input rings and the drafter's 4 local rings.
 - The vision tower is on both nodes before the pool: its bf16 weights (0.31 GiB a node) and a workspace for the
   largest picture (16,384 image tokens).
@@ -264,7 +266,7 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 ┌──────────────────────────────┬────────────────┬────────────────────┬─────────────────────┐
 │ weights (memory_free_gib 6)  │ KV pool a node │ tokens in the pool │ 1M requests at once │
 ├──────────────────────────────┼────────────────┼────────────────────┼─────────────────────┤
-│ EXL3 2.55 bpw · INT8 on      │       11.0 GiB │             ~1.15M │       1, plus ~0.1M │
+│ EXL3 2.55 bpw · INT8 on      │       10.6 GiB │              ~2.0M │      1, plus ~0.95M │
 └──────────────────────────────┴────────────────┴────────────────────┴─────────────────────┘
 ```
 
@@ -293,7 +295,7 @@ defaults and its own settings; put only what differs in `serve.local.toml`
 | `paths.weights` | **required** | The checkpoint folder, the same path on both nodes |
 | `cluster.weights_on` | `both` | Where the checkpoint's weight files are: `both` = a copy on each node; `head` / `worker` = on that node only — the other reads its half from it over the CX7 link while loading (`cluster.weights_port`, `29651`; the start takes longer, serving is the same) and keeps only the small files (config, tokenizer) |
 | `model.int8` | `true` | The attention projections and the unembed read an INT8 group-32 copy on every step (below the checkpoint's bf16); `false` = bf16 everywhere |
-| `model.kv_fp8` | `true` | The K/V cache in FP8 E4M3 (vLLM's option); `false` = bf16, twice the bytes a token (1M tokens then do not fit beside the weights) |
+| `model.kv_dtype` | `"int4"` | The full layers' K/V cache: `"int4"` Hadamard-rotated INT4 g32 (4.5 KiB a token a node), `"fp8"` FP8 E4M3 (vLLM's option, 8 KiB), `"bf16"` (vLLM's default, 16 KiB: 1M tokens then do not fit beside the weights) |
 | `server.port`, `server.api_key` | `8888`, empty | HTTP port; with a key, `/v1/*` needs `Authorization: Bearer <key>` (`/health`, `/metrics` stay open) |
 | `server.served_name` | `thinkingmachines/Inkling-2-Small` | The model name in the API |
 | `server.slots` | `4` | Requests served at the same time |

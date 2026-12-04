@@ -2,9 +2,11 @@
 // prefill ring store, rel table prep. Math and rounding points: attn.h.
 #include "kernels/attn/attn.h"
 
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 
 #include <algorithm>
+#include <type_traits>
 
 #include "core/log.h"
 #include "kernels/gemm/gemm_prim.cuh"
@@ -63,6 +65,96 @@ __device__ __forceinline__ uint32_t fp8x4(float a, float b, float c, float d) {
   const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
   return lo | (hi << 16);
 }
+// ---- INT4 KV (attn.h "INT4"): H128 / √128, the store, the read-back --------------------------------------------------
+constexpr float kHs = 0.08838834764831845f;  // fp32(128^-½)
+__device__ __forceinline__ void bfly(float& a, float& b) {
+  const float x = __fadd_rn(a, b), y = __fsub_rn(a, b);
+  a = x, b = y;
+}
+// a warp's 128-vector, lane holding dims 4·lane + i: index bits 0, 1 in the lane, bits 2 … 6 across lanes (xor 1 … 16)
+__device__ __forceinline__ void had_lane(float y[4], int lane) {
+  bfly(y[0], y[1]), bfly(y[2], y[3]);
+  bfly(y[0], y[2]), bfly(y[1], y[3]);
+#pragma unroll
+  for (int m = 1; m < 32; m <<= 1) {
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const float p = __shfl_xor_sync(0xffffffffu, y[i], m);
+      y[i] = (lane & m) ? __fsub_rn(p, y[i]) : __fadd_rn(y[i], p);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 4; ++i) y[i] = __fmul_rn(y[i], kHs);
+}
+// the MMA accumulator rows of a warp (O[dt][2·hr + e] = dim 8·dt + 2·t4 + e of row hr): bit 0 = e, bits 1, 2 = t4
+// (xor 1, 2 within the quad), bits 3 … 6 = dt; every lane must call it (the quad shuffles)
+__device__ __forceinline__ void had_frag(float O[16][4], int t4) {
+#pragma unroll
+  for (int dt = 0; dt < 16; ++dt) bfly(O[dt][0], O[dt][1]), bfly(O[dt][2], O[dt][3]);
+#pragma unroll
+  for (int m = 1; m <= 2; m <<= 1) {
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float p = __shfl_xor_sync(0xffffffffu, O[dt][j], m);
+        O[dt][j] = (t4 & m) ? __fsub_rn(p, O[dt][j]) : __fadd_rn(O[dt][j], p);
+      }
+    }
+  }
+#pragma unroll
+  for (int hb = 1; hb < 16; hb <<= 1) {
+#pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+      if (dt & hb) continue;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) bfly(O[dt][j], O[dt + hb][j]);
+    }
+  }
+#pragma unroll
+  for (int dt = 0; dt < 16; ++dt) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) O[dt][j] = __fmul_rn(O[dt][j], kHs);
+  }
+}
+// a warp's head vector y (lane: dims 4·lane + i, fp32) → H·y as INT4: the lane's 4 nibbles (dims 4·lane …, 16 bits) and
+// its group's fp16 scale (group = lane / 8)
+__device__ __forceinline__ uint32_t kv4_pack(float y[4], int lane, __half& sh) {
+  had_lane(y, lane);
+  float am = fmaxf(fmaxf(fabsf(y[0]), fabsf(y[1])), fmaxf(fabsf(y[2]), fabsf(y[3])));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+  am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 4));
+  sh = __float2half_rn(__fdiv_rn(am, 7.f));
+  const float sc = __half2float(sh);
+  uint32_t nib = 0;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const float c = sc > 0.f ? fminf(fmaxf(rintf(__fdiv_rn(y[i], sc)), -7.f), 7.f) : 0.f;
+    nib |= uint32_t(int(c) + 8) << (4 * i);
+  }
+  return nib;
+}
+// 8 nibbles (dims 8·i … of a group, low nibble first) × the group's scale → 8 bf16 (bf16_rn of the exact fp32 product)
+__device__ __forceinline__ uint4 kv4_word(uint32_t w, float sc) {
+  float f[8];
+#pragma unroll
+  for (int n = 0; n < 8; ++n)
+    f[n] = __fmul_rn(__uint_as_float(0x4B000000u | ((w >> (4 * n)) & 15u)) - 8388616.f, sc);  // (2^23 + u) − (2^23 + 8)
+  return make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]), pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
+}
+// one 32-dim group (16 B of codes, its scale) → the four 16-B chunks 4·grp … of a bf16 row (the tiles' swizzle)
+__device__ __forceinline__ void kv4_group(const uint4 c, float sc, uint8_t* row, int grp, int key) {
+  const uint32_t w[4] = {c.x, c.y, c.z, c.w};
+#pragma unroll
+  for (int i = 0; i < 4; ++i) *reinterpret_cast<uint4*>(row + (((4 * grp + i) ^ (key & 7)) << 4)) = kv4_word(w[i], sc);
+}
+// cp.async of 4 bytes (zero-filled when !ok)
+__device__ __forceinline__ void cp4(void* dst, const void* src, bool ok) {
+  const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" ::"r"(d), "l"(src), "r"(ok ? 4 : 0));
+}
+
 __device__ __forceinline__ int seq_of(const AttnRows& R, int r) {
   int b = 0;
   while (b + 1 < R.B && R.seq[b + 1] <= r) ++b;
@@ -168,7 +260,12 @@ __global__ void __launch_bounds__(256) prologue_k(AttnRows R, AttnIn in, AttnW w
     else if (defer) row = kvw + (long)r * kv.row_bytes();
     else row = kv_row(kv, true, slot, pos);
     const int e = (isv ? kKR : 0) + c0;  // element index in the row
-    if (kv.fp8) {
+    if (kv.fmt == kKvInt4) {  // full layers (attn.h INT4): codes at K / V · head · 2 B a lane, the group's scale
+      __half sh;
+      const uint32_t nib = kv4_pack(y, lane, sh);
+      *reinterpret_cast<uint16_t*>(row + (isv ? kKvHeadsR * kKvI4Codes : 0) + h * kKvI4Codes + lane * 2) = uint16_t(nib);
+      if ((lane & 7) == 0) *reinterpret_cast<__half*>(row + kKvI4Scales + h * 16 + isv * 8 + (lane >> 3) * 2) = sh;
+    } else if (kv.fmt == kKvFp8) {
       *reinterpret_cast<uint32_t*>(row + e) = fp8x4(y[0], y[1], y[2], y[3]);
     } else {
       *reinterpret_cast<uint2*>(row + 2 * e) = make_uint2(pack_bf16x2(y[0], y[1]), pack_bf16x2(y[2], y[3]));
@@ -197,6 +294,11 @@ __global__ void __launch_bounds__(256) prologue_k(AttnRows R, AttnIn in, AttnW w
     for (int i = 0; i < 4; ++i) {
       x[i] = __fmul_rn(x[i], f);
       if (full) x[i] = __fmul_rn(bf16r(x[i]), tau);
+    }
+    if (kv.fmt == kKvInt4) {  // the rotated query (attn.h INT4): H · bf16(q)
+#pragma unroll
+      for (int i = 0; i < 4; ++i) x[i] = bf16r(x[i]);
+      had_lane(x, lane);
     }
     *reinterpret_cast<uint2*>(qo + r * ldqo + c) = make_uint2(pack_bf16x2(x[0], x[1]), pack_bf16x2(x[2], x[3]));
   }
@@ -251,14 +353,18 @@ struct CoreArgs {
   float *po, *pml;  // decode-kind partials: o [kAttnMaxCh][M][24][128], (m, l) [kAttnMaxCh][M][24][2]
   bf16* y;
   int pv;  // patch bits (core_k)
+  int kf;  // KvFmt of the rows (the fold: kKvInt4 → o multiplied by H)
 };
 
 // TN keys a tile: 64 prefill-kind (1 CTA an SM), 32 decode-kind (2 CTAs an SM: more loads in flight, shorter tiles)
-template <bool FP8, bool PF, int TN>
+// KF (KvFmt): raw stage of a tile — bf16: K ‖ V rows (swizzled, read in place); FP8: K [TN][128] ‖ V [TN][128] e4m3;
+// INT4: K codes [TN][64] ‖ V codes [TN][64] ‖ the scales [TN][16] (K 4 ‖ V 4 fp16 of the KV head) — FP8 / INT4 converted
+// to the bf16 rows (kConv) after the tile's barrier
+template <int KF, bool PF, int TN>
 struct CoreSmem {
-  static constexpr int kStages = FP8 && !PF ? 3 : 2;  // prefill tiles come mostly from L2: 2 stages, room for 8 warps
-  static constexpr int kStage = FP8 ? 2 * TN * 128 : 2 * TN * 256;  // raw K ‖ V of a tile
-  static constexpr int kConv = FP8 ? 2 * TN * 256 : 0;              // bf16 K ‖ V (swizzled)
+  static constexpr int kStages = KF && !PF ? 3 : 2;  // prefill tiles come mostly from L2: 2 stages, room for 8 warps
+  static constexpr int kStage = KF == kKvInt4 ? TN * 144 : KF == kKvFp8 ? 2 * TN * 128 : 2 * TN * 256;
+  static constexpr int kConv = KF ? 2 * TN * 256 : 0;  // bf16 K ‖ V (swizzled)
   static constexpr int GW = TN + 8;                                // bias row: the warp's distances
   static constexpr int bytes(int nw) { return kStages * kStage + kConv + nw * 16 * GW * 2; }
 };
@@ -281,9 +387,10 @@ __device__ __forceinline__ float lse_sig(float m2, float L, float sink) {
 //      16-B piece (two 64-bit divisions)
 // REL (P2904 attn_rel_early, template): a tile's rel words (the bias MMA's b operands, the same addresses) loaded
 // before the tile's barrier instead of after the QK chain
-template <int NW, int TN, bool FP8, bool PF, bool PDL, bool REL = false>
+template <int NW, int TN, int KF, bool PF, bool PDL, bool REL = false>
 __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
-  using SM = CoreSmem<FP8, PF, TN>;
+  constexpr bool FP8 = KF == kKvFp8, I4 = KF == kKvInt4;
+  using SM = CoreSmem<KF, PF, TN>;
   constexpr int GW = SM::GW, NT = TN / 8, KT = TN / 16, TPU = kAttnTile / TN;
   constexpr int RT = NW * 16;
   constexpr int NST = SM::kStages;
@@ -299,7 +406,7 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
   else if constexpr (PDL) p380::enter();
   const AttnRows& R = A.R;
   const bool local = A.local;
-  const int RB = A.kv.row_bytes(), esz = FP8 ? 1 : 2;
+  const int RB = A.kv.row_bytes(), esz = FP8 ? 1 : 2;  // (bytes an element: FP8 / bf16)
 
   for (int it = blockIdx.x;; it += gridDim.x) {
     // ---- the item: sequence b, row tile rt, KV head g, chunk c ----
@@ -356,7 +463,7 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
 
     // ---- tile loads (cp.async; keys outside [lo, hi] zero-filled) ----
     auto load = [&](int tile, int st) {
-      constexpr int PPK = FP8 ? 16 : 32;  // 16-byte pieces of a key (K then V)
+      constexpr int PPK = I4 ? 9 : FP8 ? 16 : 32;  // 16-byte pieces of a key (K then V; INT4: 4 K, 4 V, the scales)
       const int j0 = tile * TN;
       uint8_t* base = stg + st * SM::kStage;
       // P2902: the tile's keys lie on page j0 / page_rows and maybe the next one (when TN ≤ page_rows; ratio 1)
@@ -372,7 +479,8 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
         if (off0 + TN > prw && g0 + 1 < P.pages) pg1 = P.table[slot * P.pages + g0 + 1];
       }
       for (int p = tid; p < TN * PPK; p += NW * 32) {
-        const int key = p / PPK, q = p % PPK, isv = q >= PPK / 2, c16 = q % (PPK / 2), j = j0 + key;
+        const int key = p / PPK, q = p % PPK, isv = I4 ? q >= 4 : q >= PPK / 2, c16 = I4 ? q & 3 : q % (PPK / 2);
+        const int j = j0 + key;
         const bool ok = j >= lo && j <= hi;
         const uint8_t* src = reinterpret_cast<const uint8_t*>(A.qc);
         if (ok) {
@@ -383,10 +491,17 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
             rp = e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
           } else if (!local) rp = A.kv.pages.at(slot, j);
           else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % kLocalRing) * RB;
-          src = rp + ((isv ? kKvHeadsR : 0) + g) * kHeadDim * esz + c16 * 16;
+          if constexpr (I4)
+            src = q == 8 ? rp + kKvI4Scales + g * 16 : rp + ((isv ? kKvHeadsR : 0) + g) * kKvI4Codes + c16 * 16;
+          else
+            src = rp + ((isv ? kKvHeadsR : 0) + g) * kHeadDim * esz + c16 * 16;
         }
-        uint8_t* dst = FP8 ? base + isv * (TN * 128) + key * 128 + c16 * 16
-                           : base + isv * (TN * 256) + key * 256 + ((c16 ^ (key & 7)) << 4);
+        uint8_t* dst;
+        if constexpr (I4)
+          dst = q == 8 ? base + 2 * TN * 64 + key * 16 : base + isv * (TN * 64) + key * 64 + c16 * 16;
+        else
+          dst = FP8 ? base + isv * (TN * 128) + key * 128 + c16 * 16
+                    : base + isv * (TN * 256) + key * 256 + ((c16 ^ (key & 7)) << 4);
         gk::cp16(dst, src, ok);
       }
     };
@@ -399,7 +514,10 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
       const uint8_t* rp;
       if (!local) rp = A.kv.pages.at(slot, j);
       else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % kLocalRing) * RB;
-      gk::l2_prefetch(rp + ((isv ? kKvHeadsR : 0) + g) * kHeadDim * esz, kHeadDim * esz);
+      if constexpr (I4)  // the head's codes (64 B); its scales ride on the same row's last line
+        gk::l2_prefetch(rp + ((isv ? kKvHeadsR : 0) + g) * kKvI4Codes, kKvI4Codes);
+      else
+        gk::l2_prefetch(rp + ((isv ? kKvHeadsR : 0) + g) * kHeadDim * esz, kHeadDim * esz);
     };
     int issued = 0;
     if (!waited) {  // P2900: before the wait
@@ -475,6 +593,14 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
           *reinterpret_cast<uint4*>(row + (((2 * c16) ^ (key & 7)) << 4)) = make_uint4(a.x, a.y, bq.x, bq.y);
           *reinterpret_cast<uint4*>(row + (((2 * c16 + 1) ^ (key & 7)) << 4)) = make_uint4(cq.x, cq.y, dq.x, dq.y);
         }
+      } else if constexpr (I4) {  // codes × scale → bf16, the same swizzled rows
+        const uint8_t* src = stg + st * SM::kStage;
+        for (int q = tid; q < 2 * TN * 4; q += NW * 32) {
+          const int isv = q / (TN * 4), key = (q % (TN * 4)) >> 2, grp = q & 3;
+          const uint4 c = *reinterpret_cast<const uint4*>(src + isv * (TN * 64) + key * 64 + grp * 16);
+          const float sc = __half2float(*reinterpret_cast<const __half*>(src + 2 * TN * 64 + key * 16 + isv * 8 + grp * 2));
+          kv4_group(c, sc, kvb + isv * (TN * 256) + key * 256, grp, key);
+        }
       }
       {
         const int nx = i + NST - 1;
@@ -482,8 +608,8 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
         gk::cp_commit();
         if constexpr (kPf > 0) prefetch(ta + nx + kPf);
       }
-      if constexpr (FP8) __syncthreads();
-      const uint8_t* Kb = FP8 ? kvb : stg + st * SM::kStage;
+      if constexpr (KF != kKvBf16) __syncthreads();
+      const uint8_t* Kb = KF != kKvBf16 ? kvb : stg + st * SM::kStage;
       const uint8_t* Vb = Kb + TN * 256;
       const int j0 = (ta + i) * TN;
       // a tile where none of the warp's rows sees a key is an exact no-op: skipped
@@ -599,6 +725,7 @@ __global__ void __launch_bounds__(NW * 32, PF ? 1 : 2) core_k(CoreArgs A) {
     }
     gk::cp_wait<0>();
     __syncthreads();  // the next item's loads reuse the stages
+    if constexpr (I4 && PF) had_frag(O, t4);  // o = H · Σ bf16(p)·(Hv) (decode-kind: in the fold, after the chunks)
 
     // ---- out: final y (prefill-kind) or this chunk's partials (decode-kind) ----
 #pragma unroll
@@ -703,6 +830,7 @@ __global__ void __launch_bounds__(256) fold_k(CoreArgs A) {
     skv = __bfloat162float(A.sk[r * A.lds + qh]);
     ld4(gp + lane * 4, gv);
   }
+  if (A.kf == kKvInt4) had_lane(o, lane);  // INT4 rows: o = H · Σ_c (the rotated chunk sums)
   const float ss = lse_sig(M2, L, skv);
   float y[4];
 #pragma unroll
@@ -721,10 +849,10 @@ int num_sms() {
   return n;
 }
 
-template <int NW, int TN, bool FP8, bool PF, bool PDL, bool REL = false>
+template <int NW, int TN, int KF, bool PF, bool PDL, bool REL = false>
 void launch_core(const CoreArgs& a, int grid, cudaStream_t s) {
-  constexpr int smem = CoreSmem<FP8, PF, TN>::bytes(NW);
-  auto k = core_k<NW, TN, FP8, PF, PDL, REL>;
+  constexpr int smem = CoreSmem<KF, PF, TN>::bytes(NW);
+  auto k = core_k<NW, TN, KF, PF, PDL, REL>;
   static bool set = false;
   if (!set) {
     CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
@@ -747,6 +875,7 @@ void attn_rel_prep(const bf16* proj, bf16* rel_t, cudaStream_t s) {
 void attn_prologue(const AttnRows& rows, const AttnIn& in, const AttnW& w, const AttnKv& kv, const AttnConv& conv,
                    bf16* qo, long ldqo, bf16* ro, long ldro, uint8_t* kvw, AttnKind kind, cudaStream_t s) {
   if (rows.M <= 0) return;
+  if (kv.fmt == kKvInt4 && !w.full) qlog::fail("attn", "INT4 rows on a local layer (full layers only)");
   const int defer = kind == kAttnPrefill && !w.full ? 1 : (kind == kAttnPrefill ? 2 : 0);
   // defer: 0 = rings written here; 1 = local prefill (rows → kvw); 2 = full prefill (rows → pages, conv ring later)
   if (kind == kAttnDec && p380::on(rows.M))
@@ -769,18 +898,27 @@ void attn_core(const AttnRows& rows, const bf16* qc, long ldqc, const bf16* rc, 
   a.kv = kv, a.kvw = kind == kAttnPrefill && !w.full ? kvw : nullptr, a.local = !w.full, a.y = y;
   a.po = static_cast<float*>(ws);
   a.pml = a.po ? a.po + size_t(kAttnMaxCh) * M * kHeadsR * kHeadDim : nullptr;
+  a.kf = kv.fmt;
+  if (kv.fmt == kKvInt4 && !w.full) qlog::fail("attn", "INT4 rows on a local layer (full layers only)");
   if (kind == kAttnPrefill) {
     const int grid = ((6 * M + 127) / 128 + B) * kKvHeadsR;
     if (patch::on(patch::attn_pf_turns)) {  // P2905: two warp groups taking turns on the tensor cores
       const bool bal = patch::on(patch::attn_pf_bal);  // P2907: the softmax's tail work in the turns
       a.pv = patch::on(patch::attn_pf_out) ? 32 : 0;  // P2909: the out step's gate / sink loads batched
-      kv.fp8 ? p2905::run<true>(a, grid, s, bal) : p2905::run<false>(a, grid, s, bal);
+      if (kv.fmt == kKvInt4) p2905::run<kKvInt4>(a, grid, s, bal);
+      else if (kv.fmt == kKvFp8) p2905::run<kKvFp8>(a, grid, s, bal);
+      else p2905::run<kKvBf16>(a, grid, s, bal);
       return;
     }
     a.pv = patch::on(patch::attn_kv_addr) ? 8 : 0;
     const bool rel = patch::on(patch::attn_rel_early);
-    if (kv.fp8) rel ? launch_core<8, 64, true, true, false, true>(a, grid, s) : launch_core<8, 64, true, true, false>(a, grid, s);
-    else rel ? launch_core<8, 64, false, true, false, true>(a, grid, s) : launch_core<8, 64, false, true, false>(a, grid, s);
+    auto pf = [&](auto kf) {
+      constexpr int KF = decltype(kf)::value;
+      rel ? launch_core<8, 64, KF, true, false, true>(a, grid, s) : launch_core<8, 64, KF, true, false>(a, grid, s);
+    };
+    if (kv.fmt == kKvInt4) pf(std::integral_constant<int, kKvInt4>{});
+    else if (kv.fmt == kKvFp8) pf(std::integral_constant<int, kKvFp8>{});
+    else pf(std::integral_constant<int, kKvBf16>{});
     return;
   }
   const bool pdl = p380::on(M), pre = pdl && patch::on(patch::attn_dec_pre);
@@ -788,17 +926,38 @@ void attn_core(const AttnRows& rows, const bf16* qc, long ldqc, const bf16* rc, 
   const int grid = std::min(2 * num_sms(), bound);
   a.pv = (pre ? 1 : 0) | (patch::on(patch::attn_dec_nopf) ? 4 : 0) | (patch::on(patch::attn_kv_addr) ? 8 : 0);
   const bool rel = patch::on(patch::attn_rel_early);
-  if (rel) {
-    if (kv.fp8) pdl ? launch_core<4, 32, true, false, true, true>(a, grid, s) : launch_core<4, 32, true, false, false, true>(a, grid, s);
-    else pdl ? launch_core<4, 32, false, false, true, true>(a, grid, s) : launch_core<4, 32, false, false, false, true>(a, grid, s);
-  } else if (kv.fp8) {
-    pdl ? launch_core<4, 32, true, false, true>(a, grid, s) : launch_core<4, 32, true, false, false>(a, grid, s);
-  } else {
-    pdl ? launch_core<4, 32, false, false, true>(a, grid, s) : launch_core<4, 32, false, false, false>(a, grid, s);
-  }
+  auto dec = [&](auto kf) {
+    constexpr int KF = decltype(kf)::value;
+    if (rel) pdl ? launch_core<4, 32, KF, false, true, true>(a, grid, s) : launch_core<4, 32, KF, false, false, true>(a, grid, s);
+    else pdl ? launch_core<4, 32, KF, false, true>(a, grid, s) : launch_core<4, 32, KF, false, false>(a, grid, s);
+  };
+  if (kv.fmt == kKvInt4) dec(std::integral_constant<int, kKvInt4>{});
+  else if (kv.fmt == kKvFp8) dec(std::integral_constant<int, kKvFp8>{});
+  else dec(std::integral_constant<int, kKvBf16>{});
   if (pre) p380::launch(fold_k<true, true>, dim3(M, kHeadsR / 8), dim3(256), 0, s, a);
   else if (pdl) p380::launch(fold_k<true>, dim3(M, kHeadsR / 8), dim3(256), 0, s, a);
   else fold_k<false><<<dim3(M, kHeadsR / 8), 256, 0, s>>>(a);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+__global__ void kv4_quant_k(const float* x, int n, uint8_t* out) {  // a warp a vector: the prologue's store
+  const int v = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+  if (v >= n) return;
+  float y[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) y[i] = x[(long)v * kHeadDim + lane * 4 + i];
+  __half sh;
+  const uint32_t nib = kv4_pack(y, lane, sh);
+  uint8_t* o = out + (long)v * (kKvI4Codes + 8);
+  *reinterpret_cast<uint16_t*>(o + lane * 2) = uint16_t(nib);
+  if ((lane & 7) == 0) *reinterpret_cast<__half*>(o + kKvI4Codes + (lane >> 3) * 2) = sh;
+}
+}  // namespace
+
+void attn_kv4_quant(const float* x, int n, uint8_t* out, cudaStream_t s) {
+  if (n <= 0) return;
+  kv4_quant_k<<<(n + 7) / 8, 256, 0, s>>>(x, n, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

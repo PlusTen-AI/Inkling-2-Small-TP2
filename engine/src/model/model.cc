@@ -304,6 +304,7 @@ void Engine::load() {
     DSpark::Init in;
     in.mtp = c_.model_dir + "/mtp.safetensors", in.rank = c_.rank, in.world = c_.world, in.comm = pc_.get();
     in.slots = c_.slots, in.ctx_rows = c_.max_rows, in.vocab = kVocab, in.s = s_;
+    in.kv_fp8 = c_.dsp_kv_fp8 < 0 ? c_.kv_dtype != 0 : c_.dsp_kv_fp8 != 0;  // its full layer: e4m3 unless kv_dtype bf16
     dsp_->load(in);
     dsp_->target(embed_, embed_norm_, &um_);
     dsp_->fold_weights(*w_, kP + "unembed.weight");
@@ -339,16 +340,20 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   // rows are positions mod R (no spec pages: a verify writes rows by position, a rejected one is rewritten later)
   if (c_.kv_pool && patch::on(patch::kv_pool)) pool_ = std::make_unique<KvPool>(1);
   cache_ = std::make_unique<Caches>(c_.slots, c_.ctx, kSlack, pool_.get(), c_.rank, c_.world);
-  const size_t kvrow = c_.kv_fp8 ? kKvRowFp8 : kKvRowBf16;
+  if (c_.kv_dtype < kKvBf16 || c_.kv_dtype > kKvInt4) qlog::fail("engine", "kv_dtype %d (0 bf16, 1 fp8, 2 int4)", c_.kv_dtype);
+  AttnKv kf, kl;  // the full layers' and the local layers' row formats (int4: the local rings stay FP8)
+  kf.fmt = c_.kv_dtype, kl.fmt = c_.kv_dtype == kKvInt4 ? kKvFp8 : c_.kv_dtype;
+  const size_t kvrow = kf.row_bytes(), kvrow_l = kl.row_bytes();
   // full layers: positional rows, a slot's rows contiguous (pool chunks mapped as it grows); the attention kernels read
   // them through a PageView of one page a slot (kvf_tbl_). Not a paged kind: Caches' page tables are per-rank position
   // splits (page g on rank g % split), and with split 1 rank 1 would own no page.
   k_kvf_ = cache_->pos_kind("kv.full", kvrow, kFullLayers);
-  k_kvl_ = cache_->state_kind("kv.local", kvrow * kLocalRing, kLocalLayers);
+  k_kvl_ = cache_->state_kind("kv.local", kvrow_l * kLocalRing, kLocalLayers);
   k_ckv_ = cache_->state_kind("conv.kv", size_t(kConvRing) * kConvKV * 2, kLayers);   // K proj ‖ V proj (this rank)
   k_ca_ = cache_->state_kind("conv.a", size_t(kConvRing) * kHidden * 2, kLayers);     // attention output a
   k_cm_ = cache_->state_kind("conv.m", size_t(kConvRing) * kHidden * 2, kLayers);     // MoE output m
-  if (dsp_) {  // the drafter's K/V: its full layer by position, its 4 local layers as rings (bf16; positional: no commit)
+  if (dsp_) {  // the drafter's K/V: its full layer by position (e4m3 unless kv_dtype bf16), its 4 local layers as bf16
+              // rings (positional: no commit)
     k_dspf_ = cache_->pos_kind("dsp.full", dsp_->row_bytes(), 1);
     k_dspr_ = cache_->state_kind("dsp.ring", dsp_->ring_bytes(), 4);
   }
@@ -356,7 +361,7 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   // ≤ kSpecRows rows a sequence), the prefill-kind local layers' own K/V rows
   dec_rows_ = std::min(c_.max_rows, c_.slots * kSpecRows);
   ws_attn_ = cache_->workspace("attn.dec", attn_ws_bytes(dec_rows_), 1);
-  ws_kvw_ = cache_->workspace("attn.kvw", kvrow, c_.max_rows);
+  ws_kvw_ = cache_->workspace("attn.kvw", kvrow_l, c_.max_rows);  // (local layers' prefill rows)
   if (pool_) {  // the slots' whole contexts when they fit (tests), else a warm-up's room — the same on every rank
     const auto f = all_ranks(*comm_, float(mem_available_gib()), s_);
     size_t want = cache_->need(c_.ctx) * c_.slots + 64;
@@ -434,7 +439,8 @@ Engine::Engine(const EngineCfg& c) : c_(c) {
   const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   qlog::ok("engine", "rank%d · weights and caches loaded · %d slots × %ldK · %s linears · %s KV · %.0f s · GPU free "
            "%.1f GiB · patches %s", c_.rank, c_.slots, c_.ctx / 1024, c_.int8 ? "INT8 g32" : "bf16",
-           c_.kv_fp8 ? "FP8" : "bf16", sec, fr / 1073741824.0, patch::active().c_str());
+           c_.kv_dtype == kKvInt4 ? "INT4 (full) / FP8 (local)" : c_.kv_dtype == kKvFp8 ? "FP8" : "bf16", sec,
+           fr / 1073741824.0, patch::active().c_str());
 }
 
 Engine::~Engine() {
@@ -641,7 +647,7 @@ void Engine::attn_call(const Layer& l, const View& v, cudaStream_t s, int sid) {
     in.k = q + kOffK, in.ldk = ld, in.v = q + kOffV, in.ldv = ld;
   }
   AttnKv kv;
-  kv.fp8 = c_.kv_fp8;
+  kv.fmt = l.full || c_.kv_dtype != kKvInt4 ? c_.kv_dtype : int(kKvFp8);
   if (l.full) {
     const int row = int(kv.row_bytes());
     kv.pages = PageView{kvf_tbl_ + size_t(full_index(l.i)) * c_.slots, 1, int(kvf_stride_ / row), row, 1, 1, 0, kvf_stride_};
@@ -813,6 +819,15 @@ void Engine::set_input_embeds(const std::vector<int>& rows) {
 }
 
 // ---- taps (the gate) ------------------------------------------------------------------------------------------------
+void Engine::dsp_rows(int slot, long p0, int n, void* host) {
+  if (!dsp_ || n <= 0) return;
+  const PosView f = cache_->pos(k_dspf_, 0);
+  const size_t row = dsp_->row_bytes();
+  CUDA_CHECK(cudaStreamSynchronize(s_));
+  CUDA_CHECK(cudaMemcpy(host, f.base + size_t(f.stride) * slot + size_t(p0) * row, size_t(n) * row,
+                        cudaMemcpyDeviceToHost));
+}
+
 void Engine::set_taps(const std::vector<int>& rows) {
   CUDA_CHECK(cudaStreamSynchronize(s_));
   for (void* p : tap_buf_) cudaFree(p);

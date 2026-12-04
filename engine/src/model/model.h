@@ -47,7 +47,9 @@ struct EngineCfg {
   int logit_rows = 64;   // rows that can get logits in one step (decode / verify)
   bool kv_pool = false;  // P125: the caches come from a pool sized by kv_pool_init (else ctx positions a slot)
   bool int8 = true;      // below the checkpoint (README "Weights"): INT8 g32 attention projections + unembed (false: bf16 everywhere)
-  bool kv_fp8 = true;    // full / local KV rows as FP8 e4m3 unit scale (false: bf16)
+  int kv_dtype = 2;      // [model] kv_dtype (attn.h KvFmt): 2 int4 = full layers' rows Hadamard INT4, local rings FP8;
+                         // 1 fp8 = FP8 e4m3 unit scale both; 0 bf16 = bf16 both
+  int dsp_kv_fp8 = -1;   // tests only (bind/engine.cpp extra): the drafter's full-layer KV, 0 bf16 / 1 e4m3; -1 = e4m3 unless kv_dtype bf16
   bool draft = false;    // the DSpark drafter (<model_dir>/mtp.safetensors; iface cfg.draft)
   bool vision = true;    // the vision tower (model/vision.h) when the tensor table places model.visual.*
 };
@@ -102,6 +104,10 @@ class Engine {
   int ntaps() const { return int(taps_.size()); }
   const void* tap(int stage) const { return tap_buf_.at(stage); }
   static std::vector<std::pair<std::string, int>> tap_names();  // (stage, bytes a row) in tap() order
+  // tests (engine/tests/spec_cal.py): the drafter's full-layer cache rows [p0, p0 + n) of a slot → host (n · its row
+  // bytes: e4m3 or bf16 K ‖ V of this rank's kv heads, dspark.h)
+  size_t dsp_row_bytes() const { return dsp_ ? dsp_->row_bytes() : 0; }
+  void dsp_rows(int slot, long p0, int n, void* host);
 
   // the vision tower (model/vision.h; null: the table does not place it) and its hook: the next step's rows whose
   // input embedding is given — staging row i (Vision::stage) for step row rows[i], taken as it is into the attn_res

@@ -138,7 +138,7 @@ void DSpark::load(const Init& in) {
   if (W_ > 1 && !comm_) qlog::fail("dspark", "world %d without a comm", W_);
   kvh_ = kDspKvHeads / W_, nqh_ = kDspQHeads / W_, inter_ = kDspInter / W_, Vh_ = kDspVocab / W_, V_ = in.vocab;
   if (V_ != Vh_ * W_) qlog::fail("dspark", "vocab %d: the q rows must be the unembed's %d", V_, Vh_ * W_);
-  slots_ = in.slots, crows_ = in.ctx_rows;
+  slots_ = in.slots, crows_ = in.ctx_rows, fp8_ = in.kv_fp8;
   St st(in.mtp);
   const long long Hh = kDspHidden, D = kDspHeadDim;
   auto vec = [&](const std::string& n, long long len) { return dup<bf16>(st.get(n, {len}).data(), len); };
@@ -242,8 +242,8 @@ void DSpark::load(const Init& in) {
   size_t lb = 0;
   for (const Layer& l : L_)
     for (const Lin* x : {&l.qkv, &l.o, &l.kvc, &l.gu, &l.down}) lb += size_t(x->npad) * x->k * 17 / 16;
-  qlog::info("dspark", "rank%d/%d · 5 layers INT8 %.2f GiB · w1 %.0f MiB · KV bf16 %zu B a row", R_, W_,
-             lb / 1073741824.0, double(kDspVocab) * kDspRank * 2 / 1048576.0, row_bytes());
+  qlog::info("dspark", "rank%d/%d · 5 layers INT8 %.2f GiB · w1 %.0f MiB · KV: full layer %s %zu B a row, rings bf16",
+             R_, W_, lb / 1073741824.0, double(kDspVocab) * kDspRank * 2 / 1048576.0, fp8_ ? "FP8" : "bf16", row_bytes());
 }
 
 void DSpark::target(const bf16* embed, const bf16* embed_norm, const Lin* unembed) {
@@ -280,8 +280,8 @@ void DSpark::fold_weights(const Weights& W, const std::string& unembed) {
 void DSpark::caches(uint8_t* full, long long full_stride, uint8_t* const ring[4], const long long ring_stride[4]) {
   cache_.kvh = kvh_;
   for (int l = 0, k = 0; l < kDspLayers; l++) {
-    if (dsp_local(l)) cache_.l[l] = DspCache{ring[k], ring_stride[k], kDspRing}, k++;
-    else cache_.l[l] = DspCache{full, full_stride, 0};
+    if (dsp_local(l)) cache_.l[l] = DspCache{ring[k], ring_stride[k], kDspRing, 0}, k++;
+    else cache_.l[l] = DspCache{full, full_stride, 0, fp8_ ? 1 : 0};
   }
   cache_ok_ = true;
 }

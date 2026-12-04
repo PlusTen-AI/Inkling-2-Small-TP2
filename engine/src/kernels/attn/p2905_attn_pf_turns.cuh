@@ -1,4 +1,4 @@
-// p2905_attn_pf_turns.cuh — P2905 attn_pf_turns: the prefill-kind attention core (attn.cu core_k<8, 64, FP8, true, …>)
+// p2905_attn_pf_turns.cuh — P2905 attn_pf_turns: the prefill-kind attention core (attn.cu core_k<8, 64, KF, true, …>)
 // as two groups of 4 warps taking turns on the tensor cores (HY4 P2021's schedule). Included by attn.cu inside its
 // anonymous namespace (CoreArgs, the constants and helpers), selected by patch::on(attn_pf_turns).
 //
@@ -10,9 +10,11 @@
 //    sub-partition; per tile the tensor-core turns G0 QK, G1 QK, G0 P·V, G1 P·V (named barriers 1 | 2), so each
 //    group's softmax runs under the other group's MMAs (the base: 8 warps in step between __syncthreads, the tensor
 //    cores idle during the softmax and the fp8 conversion)
-//  - group 0 loads the tiles' K rows, group 1 the V rows (cp.async, two tiles ahead); FP8: each thread converts exactly
-//    the pieces it loaded (no barrier on the raw stages), K of tile i + 1 by G0 under G1's P·V of tile i, V of tile
-//    i + 1 by G1 under G0's QK of tile i + 1; bf16: the K / V stages are read in place
+//  - group 0 loads the tiles' K rows, group 1 the V rows (cp.async, two tiles ahead); FP8 / INT4: each thread converts
+//    exactly the pieces it loaded (no barrier on the raw stages), K of tile i + 1 by G0 under G1's P·V of tile i, V of
+//    tile i + 1 by G1 under G0's QK of tile i + 1; bf16: the K / V stages are read in place. INT4 (full layers): a
+//    thread a (key, group pair): its two 16-B code pieces and the 4 B of their two fp16 scales; the row's o multiplied
+//    by H (attn.h INT4) before the out step, as the base
 //  - the bias MMAs issued at the head of the QK turn, their bf16 rows stored after it
 #pragma once
 
@@ -27,22 +29,24 @@ constexpr int NW = 8, TN = 64, NT = TN / 8, KT = TN / 16, RT = NW * 16, GW = TN 
 constexpr int kTile = TN * 256;        // a tile's bf16 K (or V): 64 rows of 16 swizzled 16-B chunks
 constexpr int kGs = NW * 16 * GW * 2;  // the warps' bias rows
 
-// stages: K0 K1 V0 V1 (FP8 raw e4m3 rows, bf16 the tiles themselves) ‖ FP8: the converted K ‖ V ‖ the bias rows
-template <bool FP8>
+// stages: K0 K1 V0 V1 (FP8 raw e4m3 rows; INT4 codes [TN][64] ‖ scales [TN][8]; bf16 the tiles themselves) ‖ FP8 / INT4:
+// the converted K ‖ V ‖ the bias rows
+template <int KF>
 struct Smem {
-  static constexpr int kRaw = FP8 ? TN * 128 : kTile;
+  static constexpr int kRaw = KF == kKvInt4 ? TN * 72 : KF == kKvFp8 ? TN * 128 : kTile;
   static constexpr int kConv = 4 * kRaw;
-  static constexpr int kGsOff = kConv + (FP8 ? 2 * kTile : 0);
-  static constexpr int bytes = kGsOff + kGs;  // 83,968 both
+  static constexpr int kGsOff = kConv + (KF != kKvBf16 ? 2 * kTile : 0);
+  static constexpr int bytes = kGsOff + kGs;  // 83,968 FP8 and bf16, 69,632 INT4
 };
 
 // BAL (P2907 attn_pf_bal): the softmax's tail work in the turns' free issue slots — the bias rows' bf16 stores in the
 // QK turn (after 8 MMA steps), O·α and the bf16(P) packing in the P·V turn (each just ahead of the MMAs that read it).
 // A.pv bit 32 (P2909 attn_pf_out): the out step's gate / sink words L2-prefetched at the start and all loaded before the
 // first y store (the base's load → store per 8 columns: y and g may alias, so each waited a memory round trip)
-template <bool FP8, bool BAL>
+template <int KF, bool BAL>
 __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
-  using SM = Smem<FP8>;
+  constexpr bool FP8 = KF != kKvBf16, I4 = KF == kKvInt4;  // FP8: the stages are converted (FP8 or INT4)
+  using SM = Smem<KF>;
   extern __shared__ __align__(128) uint8_t sm[];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g8 = lane >> 2, t4 = lane & 3;
   const int grp = warp >> 2, gt = tid & 127;
@@ -51,7 +55,7 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
   const AttnRows& R = A.R;
   const bool local = A.local;
   const int RB = A.kv.row_bytes();
-  constexpr int esz = FP8 ? 1 : 2;
+  constexpr int esz = KF == kKvFp8 ? 1 : 2;
 
   // ---- the item (the base's prefill-kind order: one a CTA, the longest row tiles first) ----
   int b, rem = blockIdx.x, r0 = 0, n = 0, p0 = 0;
@@ -102,7 +106,7 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
   // zero fill for keys outside [lo, hi]); this thread's 16-B pieces p = gt + 128k (FP8 8 a row, bf16 16)
   auto load = [&](int isv, int i) {
     if (i >= ntl) return;
-    constexpr int PPK = FP8 ? 8 : 16;
+    constexpr int PPK = KF == kKvFp8 ? 8 : 16;
     const int j0 = (ta + i) * TN;
     uint8_t* base = stage(isv, i);
     const PageView& P = A.kv.pages;
@@ -116,11 +120,10 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
       pg0 = P.table[slot * P.pages + g0];
       if (off0 + TN > prw && g0 + 1 < P.pages) pg1 = P.table[slot * P.pages + g0 + 1];
     }
-#pragma unroll
-    for (int k = 0; k < TN * PPK / 128; ++k) {
-      const int p = gt + 128 * k, key = p / PPK, c16 = p % PPK, j = j0 + key;
+    if constexpr (I4) {  // key gt / 2, groups 2·(gt & 1) and + 1: their codes and scales
+      const int key = gt >> 1, pr = gt & 1, j = j0 + key;
       const bool ok = j >= lo && j <= hi;
-      const uint8_t* src = reinterpret_cast<const uint8_t*>(A.qc);
+      const uint8_t *src = reinterpret_cast<const uint8_t*>(A.qc), *ssrc = src;
       if (ok) {
         const uint8_t* rp;
         if (A.kvw && j >= p0) rp = A.kvw + (long)(r0 + j - p0) * RB;
@@ -129,10 +132,31 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
           rp = e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
         } else if (!local) rp = P.at(slot, j);
         else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % kLocalRing) * RB;
-        src = rp + ((isv ? kKvHeadsR : 0) + g) * kHeadDim * esz + c16 * 16;
+        src = rp + ((isv ? kKvHeadsR : 0) + g) * kKvI4Codes + pr * 32;
+        ssrc = rp + kKvI4Scales + g * 16 + isv * 8 + pr * 4;
       }
-      uint8_t* dst = FP8 ? base + key * 128 + c16 * 16 : base + key * 256 + ((c16 ^ (key & 7)) << 4);
-      gk::cp16(dst, src, ok);
+      gk::cp16(base + key * 64 + pr * 32, src, ok);
+      gk::cp16(base + key * 64 + pr * 32 + 16, ok ? src + 16 : src, ok);
+      cp4(base + TN * 64 + key * 8 + pr * 4, ssrc, ok);
+    } else {
+#pragma unroll
+      for (int k = 0; k < TN * PPK / 128; ++k) {
+        const int p = gt + 128 * k, key = p / PPK, c16 = p % PPK, j = j0 + key;
+        const bool ok = j >= lo && j <= hi;
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(A.qc);
+        if (ok) {
+          const uint8_t* rp;
+          if (A.kvw && j >= p0) rp = A.kvw + (long)(r0 + j - p0) * RB;
+          else if (pa) {
+            const int e = off0 + key;
+            rp = e < prw ? pg0 + (long)e * RB : pg1 + (long)(e - prw) * RB;
+          } else if (!local) rp = P.at(slot, j);
+          else rp = A.kv.ring + slot * A.kv.ring_stride + (long long)(j % kLocalRing) * RB;
+          src = rp + ((isv ? kKvHeadsR : 0) + g) * kHeadDim * esz + c16 * 16;
+        }
+        uint8_t* dst = KF == kKvFp8 ? base + key * 128 + c16 * 16 : base + key * 256 + ((c16 ^ (key & 7)) << 4);
+        gk::cp16(dst, src, ok);
+      }
     }
   };
   // FP8: the pieces this thread loaded of tile i (stage i & 1) → bf16, the base's swizzled rows (exact)
@@ -140,14 +164,25 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
     if (i >= ntl) return;
     const uint8_t* src = stage(isv, i);
     uint8_t* dstb = sm + SM::kConv + isv * kTile;
+    if constexpr (I4) {  // the two groups this thread loaded
+      const int key = gt >> 1, pr = gt & 1;
+      const uint32_t sw = *reinterpret_cast<const uint32_t*>(src + TN * 64 + key * 8 + pr * 4);
+      __half2 h2 = *reinterpret_cast<const __half2*>(&sw);
 #pragma unroll
-    for (int k = 0; k < 4; ++k) {
-      const int p = gt + 128 * k, key = p >> 3, c16 = p & 7;
-      const uint4 v = *reinterpret_cast<const uint4*>(src + key * 128 + c16 * 16);
-      const uint2 a = fp8x4_bf16(v.x), bq = fp8x4_bf16(v.y), cq = fp8x4_bf16(v.z), dq = fp8x4_bf16(v.w);
-      uint8_t* row = dstb + key * 256;
-      *reinterpret_cast<uint4*>(row + (((2 * c16) ^ (key & 7)) << 4)) = make_uint4(a.x, a.y, bq.x, bq.y);
-      *reinterpret_cast<uint4*>(row + (((2 * c16 + 1) ^ (key & 7)) << 4)) = make_uint4(cq.x, cq.y, dq.x, dq.y);
+      for (int u = 0; u < 2; ++u) {
+        const uint4 c = *reinterpret_cast<const uint4*>(src + key * 64 + pr * 32 + u * 16);
+        kv4_group(c, __half2float(u ? __high2half(h2) : __low2half(h2)), dstb + key * 256, 2 * pr + u, key);
+      }
+    } else {
+#pragma unroll
+      for (int k = 0; k < 4; ++k) {
+        const int p = gt + 128 * k, key = p >> 3, c16 = p & 7;
+        const uint4 v = *reinterpret_cast<const uint4*>(src + key * 128 + c16 * 16);
+        const uint2 a = fp8x4_bf16(v.x), bq = fp8x4_bf16(v.y), cq = fp8x4_bf16(v.z), dq = fp8x4_bf16(v.w);
+        uint8_t* row = dstb + key * 256;
+        *reinterpret_cast<uint4*>(row + (((2 * c16) ^ (key & 7)) << 4)) = make_uint4(a.x, a.y, bq.x, bq.y);
+        *reinterpret_cast<uint4*>(row + (((2 * c16 + 1) ^ (key & 7)) << 4)) = make_uint4(cq.x, cq.y, dq.x, dq.y);
+      }
     }
   };
 
@@ -347,6 +382,7 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
     }
   }
   gk::cp_wait<0>();
+  if constexpr (I4) had_frag(O, t4);  // o = H · Σ bf16(p)·(Hv) (attn.h INT4; the base's function)
 
   // ---- out: the final y (the base's arithmetic) ----
   if (outb) {  // P2909: every gate / sink word of the thread's rows loaded before the first y store
@@ -396,22 +432,22 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
   }
 }
 
-template <bool FP8, bool BAL>
+template <int KF, bool BAL>
 void launch(const CoreArgs& a, int grid, cudaStream_t s) {
-  constexpr int smem = Smem<FP8>::bytes;
+  constexpr int smem = Smem<KF>::bytes;
   static bool set = false;
   if (!set) {
-    CUDA_CHECK(cudaFuncSetAttribute(turns_k<FP8, BAL>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+    CUDA_CHECK(cudaFuncSetAttribute(turns_k<KF, BAL>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     set = true;
   }
-  turns_k<FP8, BAL><<<grid, NW * 32, smem, s>>>(a);
+  turns_k<KF, BAL><<<grid, NW * 32, smem, s>>>(a);
   CUDA_CHECK(cudaGetLastError());
 }
 
 // bal: P2907; a.pv bit 32: P2909 (set by the caller)
-template <bool FP8>
+template <int KF>
 void run(const CoreArgs& a, int grid, cudaStream_t s, bool bal) {
-  bal ? launch<FP8, true>(a, grid, s) : launch<FP8, false>(a, grid, s);
+  bal ? launch<KF, true>(a, grid, s) : launch<KF, false>(a, grid, s);
 }
 
 }  // namespace p2905

@@ -3,7 +3,8 @@
 // docs/model.md (drafter; vLLM @71c75dbd), reference tools/ref/dspark_ref.py, kernels
 // kernels/dspark/dspark.h. Precision is the drafter's own (the accept rule keeps the output): every big linear as an
 // INT8 g32 copy (kInt8Only; q‖k‖v, o, gate‖up, down, the folded head, k_ctx‖v_ctx — every step kind), rnn_proj bf16,
-// KV bf16.
+// KV: the full layer's rows (they grow with the context) FP8 e4m3 unit scale when the engine's KV is FP8, else bf16;
+// the 4 local rings bf16.
 // TP (world 2): q heads 24 / kv heads 4 a rank, o / down input halves → bf16 all-reduce (fp32 rank-order sum), MLP
 // inter 9216 a rank, the vocabulary halves of the shared unembed and of the fold; the Markov chain on both ranks
 // (greedy: each rank's (max, id) exchanged; drawn drafts: the bf16 half rows gathered into full rows, the same draws on
@@ -44,6 +45,7 @@ class DSpark {
     int slots = 1;                // sequences a draft call at most (f rows by slot)
     int ctx_rows = 8192;          // rows a ctx call at most (a prefill chunk / a verify step)
     int vocab = kDspVocab;        // the Spec's V (q rows); ids ≥ kDspVocabReal are −inf
+    bool kv_fp8 = false;          // the full layer's rows in e4m3 (the engine: its kv_fp8)
     cudaStream_t s = nullptr;
   };
   DSpark() = default;
@@ -59,9 +61,11 @@ class DSpark {
   void fold(const bf16* lm, int rows);
   void fold_weights(const Weights& W, const std::string& unembed);
 
-  // cache kinds' bytes (this rank): a full-layer row, a ring slot (kDspRing rows) of one local layer
-  size_t row_bytes() const { return size_t(kvh_) * 512; }
-  size_t ring_bytes() const { return size_t(kDspRing) * row_bytes(); }
+  // cache kinds' bytes (this rank): a full-layer row (e4m3 256 B a kv head, bf16 512), a ring slot (kDspRing bf16 rows)
+  // of one local layer
+  size_t row_bytes() const { return size_t(kvh_) * (fp8_ ? 256 : 512); }
+  size_t ring_bytes() const { return size_t(kDspRing) * kvh_ * 512; }
+  bool kv_fp8() const { return fp8_; }
   // views: the full layer's rows (base + slot · stride + pos · row) and the 4 local layers' rings (layers 0, 1, 3, 4)
   void caches(uint8_t* full, long long full_stride, uint8_t* const ring[4], const long long ring_stride[4]);
 
@@ -104,7 +108,7 @@ class DSpark {
   int R_ = 0, W_ = 1, kvh_ = kDspKvHeads, nqh_ = kDspQHeads, inter_ = kDspInter, Vh_ = kDspVocab, V_ = kDspVocab;
   int slots_ = 1, crows_ = 0, B_ = 0;
   DspCaches cache_{};
-  bool fold_ok_ = false, cache_ok_ = false;
+  bool fold_ok_ = false, cache_ok_ = false, fp8_ = false;
   // context buffers (pieces of ≤ kCtxPiece rows)
   bf16 *cmix_ = nullptr, *ckv_ = nullptr, *crow5_ = nullptr;  // [5][P][4608] · [5][P][kvc] · [ctx_rows][4608] (f mixes)
   DspCtxRow *cmeta_ = nullptr, *hmeta_ = nullptr;             // device / pinned [ctx_rows]

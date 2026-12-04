@@ -15,6 +15,10 @@ Slots as engine/tests/conc_prof.py (doc_long rotated per slot + the thinking + c
         round, the phases (core/spec SpecStats)
   --mix the variants of a phase interleaved round by round (a seeded draw a round) on the same sequences — a paired
         comparison: the content's acceptance is the same for all of them (rules only: no '-' variant)
+  --arms bf16,fp8  the whole run once per drafter full-layer KV format (a fresh engine each: a child process per arm,
+        port + 10 · i; the target KV as the engine's kv_fp8), then the arms' [var] lines side by side; the bf16 arm
+        prints the range of slot 0's drafter full-layer rows after its first prefill ([range]: K, V max, rms, share
+        below e4m3's normal range, the unit-scale e4m3 round trip's relative error vs a per-row-scaled one)
 Rank 0 prints. A slot stops at an end token (c1)."""
 import argparse
 import os
@@ -50,6 +54,8 @@ ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--prompts", default="/work/results/ref/prompts.json")
 ap.add_argument("--chunk", type=int, default=SV["chunk"])
+ap.add_argument("--arms", default="", help="bf16,fp8: one child run per drafter full-layer KV format")
+ap.add_argument("--dsp-kv", default="", choices=("", "bf16", "fp8"), help="(a child of --arms) the drafter's format")
 ap.add_argument("--rank", type=int, required=True)
 ap.add_argument("--head-ip", required=True)
 ap.add_argument("--port", type=int, default=29611)
@@ -71,10 +77,38 @@ def parse(spec):
     return out
 
 
+if a.arms:  # the parent: one child per arm, in order (both ranks run the same children)
+    import subprocess
+    argv = [x for x in sys.argv[1:]]
+    i = argv.index("--arms")
+    del argv[i:i + 2]
+    pi = argv.index("--port") if "--port" in argv else -1
+    if pi >= 0:
+        del argv[pi:pi + 2]
+    sums = []
+    for k, arm in enumerate(a.arms.split(",")):
+        say(f"[arm] {arm}: drafter full-layer KV {arm}")
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), *argv, "--dsp-kv", arm, "--port",
+                              str(a.port + 10 * k)], stdout=subprocess.PIPE, text=True)
+        for ln in p.stdout:  # (streamed: rank 0's children print, rank 1's say nothing)
+            if R0:
+                sys.stdout.write(ln)
+                sys.stdout.flush()
+            if ln.startswith("[var] "):
+                sums.append(f"{arm}: " + ln[6:].rstrip())
+        if p.wait():
+            sys.exit(p.returncode)
+    say("[arms]\n" + "\n".join(sums))
+    sys.exit(0)
+
 S, CH = a.slots, a.chunk
 NR = 1 + M.DRAFTS
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
-E.init(ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, max(NR * S, 64)))
+cfg = ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, S, a.ctx + CH, CH, max(NR * S, 64))
+if a.dsp_kv:
+    cfg["extra"]["dsp_kv_fp8"] = int(a.dsp_kv == "fp8")
+facts = E.init(cfg)
+say(f"[cfg] target KV {facts['kv_dtype']} · drafter full-layer row {facts['dsp_row_bytes']} B a rank")
 f = ext.after_init(E, M)
 base = E.spec_rule([], 0, 0)  # [fixed, solo, t2, …] as draft_init left it
 say(f"[rule] draft_init: {dict(f)} · fixed {base[0]:.0f} solo {base[1]:.0f} th {','.join(f'{x:g}' for x in base[2:8])}")
@@ -101,6 +135,31 @@ def prefill(b):
             E.step(iface.LAST, ids[c0:c0 + n], list(range(c0, c0 + n)), [b], [0, n], False, [])
     E.spec_begin(b, T, 1000 + b, 0, tk, tp, 0.0, 1.0, 0.0, 0.0, True)
     E.sync()
+    global ranged
+    if not ranged and R0 and a.dsp_kv == "bf16":
+        ranged = True
+        rng_line(E.dsp_rows(b, 0, len(ids)), len(ids))
+
+
+ranged = False
+
+
+def rng_line(rows, n):
+    """rows uint8 [n][kvh · 512] (bf16 K ‖ V, this rank's kv heads)"""
+    kvh = rows.shape[1] // 512
+    x = rows.view(torch.bfloat16).float().view(-1, 2, kvh, 128)
+    out = []
+    for i, nm in enumerate("KV"):
+        v = x[:, i]
+        e4 = lambda y: y.clamp(-448, 448).to(torch.float8_e4m3fn).float()  # noqa: E731
+        sc = v.abs().amax(-1, keepdim=True).clamp_min(1e-30) / 448
+        u = ((e4(v) - v).norm() / v.norm()).item()
+        r = ((e4(v / sc) * sc - v).norm() / v.norm()).item()
+        q = torch.quantile(v.abs().flatten()[::7], torch.tensor([0.5, 0.999])).tolist()
+        out.append(f"{nm} max {v.abs().max().item():.3g} (p50 {q[0]:.3g}, p99.9 {q[1]:.3g}) rms "
+                   f"{v.pow(2).mean().sqrt().item():.3g} <2^-6 {(v.abs() < 2 ** -6).float().mean().item() * 100:.1f}% "
+                   f"· e4m3 rel err unit {u * 100:.2f}% / per-row scale {r * 100:.2f}%")
+    say(f"[range] slot 0 drafter full-layer rows 0 … {n - 1} (rank 0's {kvh} kv heads): " + " | ".join(out))
 
 
 def setup(c4, val):

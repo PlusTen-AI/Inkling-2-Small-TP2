@@ -7,7 +7,7 @@
 //   mix        DFlare: out_j(r) = bf16(RMSNorm_{w_j}(Σ_t α[j][t] · tap_t(r))) for the 6 mixes (draft layers 0 … 4, the
 //              Markov head 5), α = softmax_fp32(fuse_weight) (load), the taps read once for all mixes asked
 //   ctx K/V    every committed target row r, every draft layer l: k = rope(bf16(RMSNorm_{k_norm_ctx}(k per head)), r),
-//              v as projected → draft layer l's cache row of position r (bf16 K ‖ V of this rank's kv heads)
+//              v as projected → draft layer l's cache row of position r (K ‖ V of this rank's kv heads, the layer's format)
 //   block      rows j = 0 … 7 of a sequence at positions p … p + 7 (p = the anchor: the position of `last`): row 0 =
 //              bf16(RMSNorm_{embed_norm}(embed[last])), rows 1 … 7 = mask_embed; per layer q / k per-head RMSNorm (bf16)
 //              + RoPE (θ 1e6, neox, fp32 math), the block's K / V written at p … p + 7, attention non-causal over the
@@ -15,10 +15,13 @@
 //   Markov     the rnn_hidden head's sequential step (gate / candidate / out of the fp32 rnn_proj rows, each op rounded
 //              to bf16 as the reference), the folded head's softcapped logits (30) of this rank's vocabulary part,
 //              greedy candidates (value, id) per rank, and the draws' q rows
-// Cache rows (this rank, kvh kv heads): K[kvh][128] ‖ V[kvh][128] bf16 = kvh · 512 bytes. The draft KV stays bf16: the
-// values are not normalized (vLLM refuses an FP8 draft KV, inkling2/speculator_config.py:19-24). A layer's rows: slot s,
-// position p at base + s · stride + (ring ? p % ring : p) · row (the full layer: positional; the local layers: a ring of
-// kDspRing rows a slot — the window 1024 + the block 8 fit, every stale row is rewritten before it is read).
+// Cache rows (this rank, kvh kv heads): K[kvh][128] ‖ V[kvh][128] — bf16 (kvh · 512 bytes) or, a layer with fp8 set (the
+// full layer when the engine's KV is FP8: it grows with the context), e4m3 unit scale (kvh · 256 bytes; satfinite RNE
+// from the fp32 value, read back exactly — the target KV's convention, kernels/attn). The drafter's precision is free
+// (every draft is verified by the target: the output does not change); vLLM keeps its draft KV bf16
+// (inkling2/speculator_config.py:19-24). The local rings stay bf16 (fixed per slot). A layer's rows: slot s, position p
+// at base + s · stride + (ring ? p % ring : p) · row (the full layer: positional; the local layers: a ring of kDspRing
+// rows a slot — the window 1024 + the block 8 fit, every stale row is rewritten before it is read).
 #pragma once
 #include "core/common.h"
 
@@ -39,11 +42,12 @@ struct DspTaps {
   const bf16* p[kDspTaps];
   long long ld;
 };
-// one draft layer's cache (see above); ring 0: positional
+// one draft layer's cache (see above); ring 0: positional; fp8: e4m3 rows
 struct DspCache {
   uint8_t* base;
   long long stride;
   int ring;
+  int fp8;
 };
 struct DspCaches {
   DspCache l[kDspLayers];
@@ -51,7 +55,7 @@ struct DspCaches {
 #ifdef __CUDACC__
   __device__ uint8_t* row(int layer, int slot, long long pos) const {
     const DspCache& c = l[layer];
-    return c.base + slot * c.stride + (c.ring ? pos % c.ring : pos) * (long long)(kvh * 512);
+    return c.base + slot * c.stride + (c.ring ? pos % c.ring : pos) * (long long)(kvh * (c.fp8 ? 256 : 512));
   }
 #endif
 };

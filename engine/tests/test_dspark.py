@@ -14,6 +14,11 @@ they come from).
      decode-kind context rows through ctx_dev captured in a graph (PDL) == eager (base) — the cache rows bitwise
   3. TP2 (both ranks in this process, the collectives by an in-process stand-in): drafts == world 1's (greedy; logits
      within the gate's error), drawn drafts the same on both ranks
+  5. FP8 full-layer KV (the engine's kv_fp8): the same contexts into an e4m3 instance — the bf16 rows' range (K, V: max,
+     share below e4m3's normal range, the unit-scale round trip's error vs a per-row-scaled one), the e4m3 rows == the
+     bf16 rows rounded (V bitwise; K from fp32: within one e4m3 step), greedy drafts and the 7 steps' logits vs the bf16
+     instance (max |Δz| on the common prefix, top tokens agreeing), batch invariance and P751/P3108 graph vs eager
+     bitwise at c 4; its ms beside 4.'s
   4. ms: one draft round at c = 1 and c = 4 (greedy: P751 / P3108 / P3109 off → on), contexts 8K (world 1 and both TP2 ranks on one GPU — the TP2 number is two
      ranks' work + stand-in copies, not a TP2 time); the context write of an 8K prompt chunk; vs the byte floor
 --build: compile only."""
@@ -35,7 +40,8 @@ ap.add_argument("--build", action="store_true")
 ap.add_argument("--model", default="/models/Inkling-2-Small-EXL3-2.55bpw-g28")
 ap.add_argument("--no-tp2", action="store_true")
 ap.add_argument("--no-time", action="store_true")
-ap.add_argument("--no-ref", action="store_true")  # skip 1.'s reference comparisons (no reference weights on the GPU)
+ap.add_argument("--no-ref", action="store_true")
+ap.add_argument("--fp8-only", action="store_true")  # 5. (and 4.'s ms) only: skip 1. – 3.  # skip 1.'s reference comparisons (no reference weights on the GPU)
 a = ap.parse_args()
 SRC = ["src/model/dspark.cc", "src/kernels/dspark/dspark.cu", "src/kernels/linear/linear.cu",
        "src/kernels/sample/sample.cu", "src/kernels/sample/penalty.cu", "src/kernels/misc/misc.cu", "src/core/spec.cc",
@@ -91,7 +97,7 @@ D = LM.draft(G1, SEQ, False, MAXPOS)[0][0]
 Z = [[LM.logits(G1, i, b).float() for i in range(7)] for b in range(4)]
 print(f"[dspark] engine drafts {D}", flush=True)
 
-ref = R.Draft(MTP, embed, enorm, lmw, int8=True) if not a.no_ref else None
+ref = R.Draft(MTP, embed, enorm, lmw, int8=True) if not (a.no_ref or a.fp8_only) else None
 worst, bad = 0.0, 0
 for b in range(4 if ref is not None else 0):
     ref.ctx(b, TP[b], list(range(LENS[b])))
@@ -115,7 +121,7 @@ print(f"[dspark] gate (INT8 ref, teacher-forced): max |z − z_ref| {worst:.3f} 
       flush=True)
 del ref
 torch.cuda.empty_cache()
-refb = R.Draft(MTP, embed, enorm, lmw, int8=False) if not a.no_ref else None
+refb = R.Draft(MTP, embed, enorm, lmw, int8=False) if not (a.no_ref or a.fp8_only) else None
 agree = [0] * 7
 pref = 0
 for b in range(4 if refb is not None else 0):
@@ -135,13 +141,13 @@ torch.cuda.empty_cache()
 
 # ---- 2. batch invariance + drawn q rows ------------------------------------------------------------------------------
 inv = True
-for b in range(4):
+for b in range(0 if a.fp8_only else 4):
     d1 = LM.draft(G1, [SEQ[b]], False, MAXPOS)[0][0][0]
     inv &= d1 == D[b] and all(same(LM.logits(G1, i, 0), Z[b][i].bfloat16()) for i in range(7))
 SEQT = [(b, LENS[b], LAST[b], 1.0, 0, 1.0, 0.0, 99 + b) for b in range(4)]
 DT, QP = LM.draft(G1, SEQT, False, MAXPOS)[0]
 qok = True
-for b in range(4):
+for b in range(0 if a.fp8_only else 4):
     for i in range(7):
         z = LM.logits(G1, i, b).float()
         z[200058:] = float("-inf")
@@ -173,7 +179,7 @@ def snap(seqs):
 
 
 gok, gn = True, 0
-for B in (1, 4):
+for B in (() if a.fp8_only else (1, 4)):
     for seqs in (SEQ[:B], SEQT[:B]):
         pset(False)
         base = snap(seqs)
@@ -195,7 +201,7 @@ print(f"[dspark] P751 + P3108 + P3109 vs off: {gn} draft calls (c 1 / 4, greedy 
       f"rows {'ok' if cok else 'FAIL'}", flush=True)
 
 # ---- 3. TP2 ----------------------------------------------------------------------------------------------------------
-if not a.no_tp2:
+if not a.no_tp2 and not a.fp8_only:
     G2 = LM.make(MTP, 2, SLOTS, CROWS, MAXPOS)
     LM.target(G2, embed, enorm, lmw)
     setup(G2)
@@ -212,11 +218,85 @@ if not a.no_tp2:
           f"ties) · max |z − z_w1| {tp_err:.3f} · drawn drafts same on both ranks {'ok' if drawn_same else 'FAIL'} → "
           f"{'PASS' if t_ok else 'FAIL'}", flush=True)
 
+# ---- 5. FP8 full-layer KV --------------------------------------------------------------------------------------------
+E4 = torch.float8_e4m3fn
+
+
+def e4(x):  # unit-scale e4m3 round trip (satfinite RNE, as the kernels)
+    return x.float().clamp(-448, 448).to(E4).float()
+
+
+def range_line(rows, kvh, tag):
+    """rows uint8 [n][kvh · 512] (bf16 K ‖ V) → one line: per K / V max |x|, rms, share < 2^-6, unit-scale e4m3 round
+    trip's relative L2 error vs a per-row (token, kv head) amax/448-scaled one"""
+    x = rows.view(torch.bfloat16).float().view(-1, 2, kvh, 128)
+    out = []
+    for i, nm in enumerate("KV"):
+        v = x[:, i]
+        amax = v.abs().amax(-1, keepdim=True).clamp_min(1e-30)
+        sc = amax / 448
+        u = (e4(v) - v).norm() / v.norm()
+        r = (e4(v / sc) * sc - v).norm() / v.norm()
+        out.append(f"{nm} max {v.abs().max().item():.3g} rms {v.pow(2).mean().sqrt().item():.3g} <2^-6 "
+                   f"{(v.abs() < 2 ** -6).float().mean().item() * 100:.1f}% · e4m3 rel err unit {u.item() * 100:.2f}% "
+                   f"/ per-row scale {r.item() * 100:.2f}%")
+    return f"[dspark] {tag} range: " + " | ".join(out)
+
+
+G8 = None
+if True:
+    G8 = LM.make(MTP, 1, SLOTS, CROWS, MAXPOS, True)
+    LM.target(G8, embed, enorm, lmw)
+    setup(G8)
+    kvh = 8
+    rows = torch.stack([LM.cache_row(G1, 0, 2, b, p) for b in range(4) for p in range(LENS[b])]).cpu()
+    print(range_line(rows, kvh, f"full-layer rows (synthetic taps, {rows.shape[0]} rows)"), flush=True)
+    r8 = torch.stack([LM.cache_row(G8, 0, 2, b, p) for b in range(4) for p in range(LENS[b])]).cpu()
+    xb = rows.view(torch.bfloat16).view(-1, 2, kvh, 128)
+    x8 = r8.view(E4).view(-1, 2, kvh, 128)
+    vbit = torch.equal(x8[:, 1].view(torch.uint8), xb[:, 1].float().clamp(-448, 448).to(E4).view(torch.uint8))
+    kq = xb[:, 0].float().clamp(-448, 448).to(E4)
+    kmis = (x8[:, 0].view(torch.uint8) != kq.view(torch.uint8))
+    kstep = (x8[:, 0].view(torch.uint8).int() - kq.view(torch.uint8).int()).abs().max().item()
+    D8 = LM.draft(G8, SEQ, False, MAXPOS)[0][0]
+    Z8 = [[LM.logits(G8, i, b).float() for i in range(7)] for b in range(4)]
+    agree8, pref8, dz = 0, 0, 0.0
+    for b in range(4):
+        k = 0
+        while k < 7 and D8[b][k] == D[b][k]:
+            k += 1
+        pref8 += k
+        agree8 += sum(D8[b][i] == D[b][i] for i in range(7))
+        for i in range(min(k + 1, 7)):  # the steps fed the same previous tokens
+            m = torch.isfinite(Z[b][i])
+            dz = max(dz, (Z8[b][i][m] - Z[b][i][m]).abs().max().item())
+    top1 = sum(int(Z8[b][i].argmax() == Z[b][i].argmax()) for b in range(4) for i in range(7))
+    inv8 = True
+    for b in range(4):
+        d1 = LM.draft(G8, [SEQ[b]], False, MAXPOS)[0][0][0]
+        inv8 &= d1 == D8[b] and all(same(LM.logits(G8, i, 0), Z8[b][i].bfloat16()) for i in range(7))
+    pset(False)
+    o0 = LM.draft(G8, SEQ, False, MAXPOS)[0]
+    l0 = [LM.logits(G8, i, b) for b in range(4) for i in range(7)]
+    pset(True)
+    g8 = True
+    for k in range(3):
+        o = LM.draft(G8, SEQ, False, MAXPOS)[0]
+        g8 &= o == o0 and all(bits(x, y) for x, y in zip([LM.logits(G8, i, b) for b in range(4) for i in range(7)], l0))
+    f8_ok = vbit and kstep <= 1 and inv8 and g8
+    ok &= f8_ok
+    print(f"[dspark] FP8 rows: V == e4m3(bf16 V) bitwise {'ok' if vbit else 'FAIL'} · K (from fp32) vs e4m3(bf16 K): "
+          f"{kmis.float().mean().item() * 100:.3f}% differ, max {kstep} step · drafts vs bf16 KV: {agree8}/28 equal, "
+          f"mean common prefix {pref8 / 4:.2f} of 7, top-1 of the 28 steps' logits {top1}/28 (steps after a different "
+          f"draft see another token), max |z8 − z| on the common prefix {dz:.3f} · batch invariance "
+          f"{'ok' if inv8 else 'FAIL'} · P751/P3108/P3109 vs off (c 4, eager/capture/replay) {'ok' if g8 else 'FAIL'} "
+          f"→ {'PASS' if f8_ok else 'FAIL'}", flush=True)
+
 # ---- 4. ms -----------------------------------------------------------------------------------------------------------
 if not a.no_time:
     N = 8192
     TT = taps(N)
-    for G in [G1] + ([G2] if not a.no_tp2 else []):
+    for G in [G1] + ([G2] if not a.no_tp2 and not a.fp8_only else []) + ([G8] if G8 is not None else []):
         for b in range(4):
             LM.ctx(G, TT, list(range(N)), [b] * N, True)
             LM.keep(G, b, N - 1)
@@ -241,11 +321,12 @@ if not a.no_time:
         pset(True)
         ms1 = LM.time_draft(G1, seq, 10, MAXPOS)
         mst = LM.time_draft(G1, seqt, 10, MAXPOS)
+        ms8 = LM.time_draft(G8, seq, 10, MAXPOS) if G8 is not None else float("nan")
         f1 = floor_bytes(1, B) / GB * 1e3
         f2 = floor_bytes(2, B) / GB * 1e3
-        line = f"[dspark] c={B} ctx 8K world 1: greedy {ms0:.2f} → {ms1:.2f} ms (P751/P3108/P3109 off → on) · drawn {mst:.2f} ms · floor {f1:.2f} ms " \
+        line = f"[dspark] c={B} ctx 8K world 1: greedy {ms0:.2f} → {ms1:.2f} ms (P751/P3108/P3109 off → on) · FP8 full-layer KV {ms8:.2f} ms · drawn {mst:.2f} ms · floor {f1:.2f} ms " \
                f"({ms1 / f1:.2f}×) · TP2 floor a rank {f2:.2f} ms"
-        if not a.no_tp2:
+        if not a.no_tp2 and not a.fp8_only:
             ms2 = LM.time_draft(G2, seq, 5, MAXPOS)
             line += f" · TP2 both ranks on this GPU (stand-in comm) {ms2:.2f} ms"
         print(line, flush=True)

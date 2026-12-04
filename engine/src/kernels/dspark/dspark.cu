@@ -1,6 +1,8 @@
 // dspark.cu — DSpark draft kernels (contract: dspark.h). Rounding points as vLLM's inkling2 DSpark ops
 // (inkling2/nvidia/ops/dspark.py) — the draft's numerics are free (the accept rule keeps the output), kept close to the
 // maker's so the drafts are its drafts. Fixed reduction orders throughout (no atomics): deterministic, batch-invariant.
+#include <cuda_fp8.h>
+
 #include <cfloat>
 #include <climits>
 #include <cmath>
@@ -119,8 +121,14 @@ __global__ void k_keep(const bf16* __restrict__ src, const int* __restrict__ row
 }
 
 // ---- per-head RMSNorm + RoPE (one warp a head: lane holds dims lane, lane + 32 | lane + 64, lane + 96) ---------------
-// x: the head's 128 values; w: the norm weight (null: no norm); writes the rotated head to y (bf16)
-__device__ __forceinline__ void head_norm_rope(const bf16* x, const bf16* w, const float* inv, long long pos, bf16* y) {
+// a cache / q element from its fp32 value: bf16 (RNE) or e4m3 (unit scale, satfinite RNE — kernels/attn's fp8x4)
+__device__ __forceinline__ void put(bf16* y, int i, float v) { y[i] = __float2bfloat16_rn(v); }
+__device__ __forceinline__ void put(__nv_fp8_storage_t* y, int i, float v) {
+  y[i] = __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
+}
+// x: the head's 128 values; w: the norm weight (null: no norm); writes the rotated head to y (bf16 or e4m3)
+template <typename T>
+__device__ __forceinline__ void head_norm_rope(const bf16* x, const bf16* w, const float* inv, long long pos, T* y) {
   const int l = threadIdx.x & 31;
   float v[4];
 #pragma unroll
@@ -142,17 +150,51 @@ __device__ __forceinline__ void head_norm_rope(const bf16* x, const bf16* w, con
     float sn, cs;
     sincosf(ang, &sn, &cs);
     const float x1 = v[k], x2 = v[k + 2];
-    y[i] = __float2bfloat16_rn(x1 * cs - x2 * sn);
-    y[i + 64] = __float2bfloat16_rn(x2 * cs + x1 * sn);
+    put(y, i, x1 * cs - x2 * sn);
+    put(y, i + 64, x2 * cs + x1 * sn);
   }
 }
 __device__ __forceinline__ uint8_t* cache_row(const DspCaches& c, int layer, int slot, long long pos) {
   const DspCache& d = c.l[layer];
-  return d.base + slot * d.stride + (d.ring ? pos % d.ring : pos) * (long long)(c.kvh * 512);
+  return d.base + slot * d.stride + (d.ring ? pos % d.ring : pos) * (long long)(c.kvh * (d.fp8 ? 256 : 512));
 }
 __device__ __forceinline__ void copy_head(const bf16* x, bf16* y) {
   const int l = threadIdx.x & 31;
   reinterpret_cast<uint2*>(y)[l] = reinterpret_cast<const uint2*>(x)[l];
+}
+__device__ __forceinline__ uint32_t fp8x4(float a, float b, float c, float d) {  // (kernels/attn: the same conversion)
+  const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
+  const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3);
+  return lo | (hi << 16);
+}
+__device__ __forceinline__ void copy_head(const bf16* x, uint8_t* y) {  // bf16 → e4m3 (exact bf16 → fp32 first)
+  const int l = threadIdx.x & 31;
+  const uint2 u = reinterpret_cast<const uint2*>(x)[l];
+  const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+  const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+  reinterpret_cast<uint32_t*>(y)[l] = fp8x4(a.x, a.y, b.x, b.y);
+}
+// four e4m3 (bytes 0 … 3) → bf16 pairs (exact; kernels/attn's fp8x4_bf16)
+__device__ __forceinline__ uint2 fp8x4_bf16(uint32_t w) {
+  uint32_t h0, h1;
+  asm("{.reg .b16 lo, hi;\n mov.b32 {lo, hi}, %2;\n cvt.rn.f16x2.e4m3x2 %0, lo;\n cvt.rn.f16x2.e4m3x2 %1, hi;}\n"
+      : "=r"(h0), "=r"(h1)
+      : "r"(w));
+  const float2 a = __half22float2(*reinterpret_cast<__half2*>(&h0));
+  const float2 b = __half22float2(*reinterpret_cast<__half2*>(&h1));
+  __nv_bfloat162 x = __floats2bfloat162_rn(a.x, a.y), y = __floats2bfloat162_rn(b.x, b.y);
+  return make_uint2(*reinterpret_cast<uint32_t*>(&x), *reinterpret_cast<uint32_t*>(&y));
+}
+// a k head (norm + rope) and its v head into a cache row of the layer's format
+__device__ __forceinline__ void put_kv(const DspCache& d, int kvh, int h, const bf16* xk, const bf16* xv,
+                                       const bf16* kn, const float* inv, long long pos, uint8_t* row) {
+  if (d.fp8) {
+    head_norm_rope(xk, kn, inv, pos, reinterpret_cast<__nv_fp8_storage_t*>(row) + h * 128);
+    copy_head(xv, row + (kvh + h) * 128);
+  } else {
+    head_norm_rope(xk, kn, inv, pos, reinterpret_cast<bf16*>(row) + h * 128);
+    copy_head(xv, reinterpret_cast<bf16*>(row) + (kvh + h) * 128);
+  }
 }
 
 // grid (K, 5 layers), 32 · kvh threads: warp h = k head h (norm + rope) and v head h
@@ -165,9 +207,8 @@ __global__ void k_ctx_kv(const bf16* __restrict__ kv, long long kv_ld, const Dsp
   if (c.l[layer].ring && m.pos <= m.last - c.l[layer].ring) return;  // a later row of this call takes the ring row
   const int kvh = c.kvh;
   const bf16* x = kv + layer * kv_ld + (long long)k * (2 * kvh * 128);
-  bf16* row = reinterpret_cast<bf16*>(cache_row(c, layer, m.slot, m.pos));
-  head_norm_rope(x + h * 128, knorm + layer * 128, inv, m.pos, row + h * 128);
-  copy_head(x + (kvh + h) * 128, row + (kvh + h) * 128);
+  put_kv(c.l[layer], kvh, h, x + h * 128, x + (kvh + h) * 128, knorm + layer * 128, inv, m.pos,
+         cache_row(c, layer, m.slot, m.pos));
 }
 
 // ---- block -----------------------------------------------------------------------------------------------------------
@@ -239,9 +280,8 @@ __global__ void k_qk_block(bf16* qkv, const DspSeq* __restrict__ seq, int nqh, c
     head_norm_rope(x + hh * 128, qn, inv, pos, x + hh * 128);
   } else {
     const int h = hh - nqh;
-    bf16* row = reinterpret_cast<bf16*>(cache_row(c, layer, sq.slot, pos));
-    head_norm_rope(x + (nqh + h) * 128, kn, inv, pos, row + h * 128);
-    copy_head(x + (nqh + kvh + h) * 128, row + (kvh + h) * 128);
+    put_kv(c.l[layer], kvh, h, x + (nqh + h) * 128, x + (nqh + kvh + h) * 128, kn, inv, pos,
+           cache_row(c, layer, sq.slot, pos));
   }
 }
 
@@ -252,6 +292,10 @@ constexpr int kTile = 64, kLdS = 136;         // keys a tile; smem row stride (b
 constexpr int kAttnT = 96;
 constexpr size_t kPartF = size_t(kQRows) * (2 + 128);  // floats a partial: m[48], l[48], o[48][128]
 constexpr size_t kAttnSmem = size_t(2) * 2 * kTile * kLdS * 2;  // 2 stages × (K, V)
+// an e4m3 layer: one bf16 (K, V) tile (the MMAs' operands, as above) + 2 stages of the tile's e4m3 rows (K ‖ V of the
+// head, 256 B a key) — cp.async into the stages, converted (exact) into the bf16 tile before the tile's MMAs
+constexpr size_t kAttnTileB = size_t(2) * kTile * kLdS * 2, kAttnStg8 = size_t(kTile) * 256;
+static_assert(kAttnTileB + 2 * kAttnStg8 <= kAttnSmem, "e4m3 stages fit in the bf16 layout's bytes");
 
 struct Span {
   long long lo, n;  // keys [lo, lo + n)
@@ -284,7 +328,7 @@ __device__ __forceinline__ void cp16(void* sm, const void* g, bool ok) {
   asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(a), "l"(g), "r"(ok ? 16 : 0));
 }
 
-template <bool PDL>
+template <bool PDL, bool F8>
 __global__ void __launch_bounds__(kAttnT) k_attn(const bf16* __restrict__ q, int ldq, const DspSeq* __restrict__ seq,
                                                  DspCaches c, int layer, int window, float* __restrict__ ws) {
   if constexpr (PDL) p380::enter();
@@ -317,7 +361,20 @@ __global__ void __launch_bounds__(kAttnT) k_attn(const bf16* __restrict__ q, int
   for (int d = 0; d < 16; d++) o[d][0] = o[d][1] = o[d][2] = o[d][3] = 0.f;
 
   const int ntile = int((k1 - k0 + kTile - 1) / kTile);
+  uint8_t* stg8 = reinterpret_cast<uint8_t*>(smem) + kAttnTileB;  // (F8) the e4m3 stages
   auto load = [&](int ti, int st) {
+    if constexpr (F8) {  // 16 pieces of 16 B a key: K 8, V 8
+      uint8_t* S8 = stg8 + st * kAttnStg8;
+      for (int i = threadIdx.x; i < kTile * 16; i += kAttnT) {
+        const int key = i >> 4, piece = i & 15, isv = piece >> 3, off = (piece & 7) * 16;
+        const long long kp = k0 + (long long)ti * kTile + key;
+        const bool ok = kp < k1;
+        const uint8_t* row = cache_row(c, layer, sq.slot, ok ? kp : k0);
+        cp16(S8 + key * 256 + isv * 128 + off, row + (isv ? (kvh + h) * 128 : h * 128) + off, ok);
+      }
+      asm volatile("cp.async.commit_group;\n" ::);
+      return;
+    }
     bf16* Ks = smem + st * 2 * kTile * kLdS;
     bf16* Vs = Ks + kTile * kLdS;
     for (int i = threadIdx.x; i < kTile * 32; i += kAttnT) {
@@ -340,7 +397,19 @@ __global__ void __launch_bounds__(kAttnT) k_attn(const bf16* __restrict__ q, int
       asm volatile("cp.async.wait_group 0;\n" ::);
     }
     __syncthreads();
-    const bf16* Ks = smem + st * 2 * kTile * kLdS;
+    if constexpr (F8) {  // stage st (e4m3) → the bf16 tile (exact): 16 e4m3 a thread-step
+      const uint8_t* S8 = stg8 + st * kAttnStg8;
+      for (int i = threadIdx.x; i < kTile * 16; i += kAttnT) {
+        const int key = i >> 4, piece = i & 15, isv = piece >> 3, off = (piece & 7) * 16;
+        const uint4 v = *reinterpret_cast<const uint4*>(S8 + key * 256 + isv * 128 + off);
+        const uint2 a = fp8x4_bf16(v.x), b = fp8x4_bf16(v.y), cq = fp8x4_bf16(v.z), d = fp8x4_bf16(v.w);
+        bf16* dst = smem + isv * kTile * kLdS + key * kLdS + off;
+        reinterpret_cast<uint4*>(dst)[0] = make_uint4(a.x, a.y, b.x, b.y);
+        reinterpret_cast<uint4*>(dst)[1] = make_uint4(cq.x, cq.y, d.x, d.y);
+      }
+      __syncthreads();
+    }
+    const bf16* Ks = F8 ? smem : smem + st * 2 * kTile * kLdS;
     const bf16* Vs = Ks + kTile * kLdS;
     float s[8][4];
 #pragma unroll
@@ -673,13 +742,17 @@ void dsp_attn(const bf16* q, int ld_q, const DspSeq* seq, int B, int nqh, DspCac
   if (nqh != c.kvh * kGrp) qlog::fail("dspark", "attention: %d q heads over %d kv heads", nqh, c.kvh);
   static bool attr = false;
   if (!attr) {
-    CUDA_CHECK(cudaFuncSetAttribute(k_attn<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kAttnSmem)));
-    CUDA_CHECK(cudaFuncSetAttribute(k_attn<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kAttnSmem)));
+    for (auto k : {k_attn<false, false>, k_attn<true, false>, k_attn<false, true>, k_attn<true, true>})
+      CUDA_CHECK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kAttnSmem)));
     attr = true;
   }
   float* w = static_cast<float*>(ws);
-  DSP_GO(k_attn, dim3(dsp_attn_chunks(hmax), c.kvh, B), dim3(kAttnT), kAttnSmem, s, pdl, q, ld_q, seq, c, layer, window,
-         w);
+  const dim3 grid(dsp_attn_chunks(hmax), c.kvh, B);
+  const bool f8 = c.l[layer].fp8;
+  if (pdl) p380::launch(f8 ? k_attn<true, true> : k_attn<true, false>, grid, dim3(kAttnT), kAttnSmem, s, q, ld_q, seq,
+                        c, layer, window, w);
+  else (f8 ? k_attn<false, true> : k_attn<false, false>)<<<grid, kAttnT, kAttnSmem, s>>>(q, ld_q, seq, c, layer, window, w);
+  CUDA_CHECK(cudaGetLastError());
   DSP_GO(k_attn_merge, dim3(kQRows, c.kvh, B), dim3(128), 0, s, pdl, w, seq, c.kvh, nqh, window, o);
 }
 void dsp_silu_mul(const bf16* gu, int M, int n, bf16* out, cudaStream_t s, bool pdl) {

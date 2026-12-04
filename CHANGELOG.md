@@ -2,6 +2,11 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.0 — 2026-12-04
+- KV: `[model] kv_dtype` (`int4` default, `fp8`, `bf16`; replaces `kv_fp8`) — the 8 full layers' K/V Hadamard-rotated (128-point, per KV head) INT4 in groups of 32 with fp16 scales, 72 B a head vector: 4.5 KiB a token a rank (FP8 8 KiB); queries rotated before Q·K, the output rotated back; the reference forward mirrors it (`--kv-int4`): gate greedy 16 / 16, KL vs FP8 ~0.018; verify @128K c=4 166.0 → 160.2 ms
+- drafting: the DSpark drafter's full-layer KV in FP8 E4M3 (bf16 with `kv_dtype` bf16): 1 KiB a token a rank (was 2); acceptance unchanged within noise
+- memory: 5.5 KiB a token a rank (was 10)
+
 ## 1.0.0 — 2026-12-04
 - engine: Inkling-2-Small (`thinkingmachines/Inkling-2-Small` with Mia's AI Lab EXL3 2.55 bpw experts, `Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw` @ d67aa25) on two GB10, TP2 — 48 layers (40 with a 1,024-token window, 8 full), attention heads split 24 / 4 KV heads a rank, the 384 experts split by their intermediate (1152 a rank), the block attention residual and the short convolutions on both ranks after each of the 2 all-reduces a layer; text and images in
 - precision: the experts EXL3 (mcg codebook, 2 / 3 / 4 bits a layer) A16 as stored; the attention projections and the unembed through INT8 group-32 copies on every step (no bf16 copy kept; prompt rows with decode's per-row bits) — below the checkpoint's bf16, a setting (`[model] int8`, on); KV FP8 E4M3 (vLLM's option, `[model] kv_fp8`, on); everything else, the vision tower included, as stored
