@@ -110,7 +110,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | `ssh` | key login or Python ≥ 3.11 on the worker: report to the person |
 | `link` (or a `[link]` error) | the worker address, the subnet, or the MTU ping on a rail failed: recheck step 2 |
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
-| `GPU <node>` | another GPU process, or under ~111 GiB available: report what holds it; ask before anything is stopped |
+| `GPU <node>` | another GPU process, or under ~106 GiB available: report what holds it; ask before anything is stopped |
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on`: the weight files on that one, the small files on the other): `./start.sh download` copies the head's to the worker |
 | `server` / `idle CPU` | the server is already running (a note); an idle server above 3% CPU: report it |
