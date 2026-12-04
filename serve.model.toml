@@ -10,8 +10,9 @@
 #   server.slots    every DSpark round verifies all decoding sequences in one target step (8 rows each). Fixed memory per
 #                   node beside the KV pool: 115 MiB a slot (the local layers' 1088-row K/V rings 42.5, the sconv rings
 #                   63.8, the drafter's 4 local rings 8.5)
-#   server.context  1,048,576 (the model's positions); 10 KiB a token on each node (8 full layers' FP8 K/V 8 KiB, 4 KV
-#                   heads a rank, + the drafter's full layer bf16 2 KiB): one 1M-token request takes 10.0 GiB of the pool
+#   server.context  1,048,576 (the model's positions); 5.5 KiB a token on each node (8 full layers' INT4 K/V 4.5 KiB,
+#                   4 KV heads a rank, + the drafter's full layer FP8 1 KiB): one 1M-token request takes 5.5 GiB of the
+#                   pool (model.kv_dtype fp8: 9 KiB, 9.0 GiB)
 #   server.checkpoints  each a slot's rings (115 MiB) of the KV pool; the positional rows stay where they are
 #   decode.draft    DSpark, the checkpoint's drafter (mtp.safetensors: 5 layers + a Markov head): 7 drafts a round (its
 #                   block of 8 is fixed), drawn from its own distribution when a request samples (verified whole)
@@ -25,17 +26,21 @@ image = "ink2-plus"
 # memory_free_gib: kept for the system beside the KV pool (common default 12). Here 6 (lower is allowed for this
 # engine): the engine takes ~98.8 GiB a rank at the default 8192-row chunk + the vision tower (its weights and its
 # workspace on every rank), a node has ~117.5 available, and the pool must hold one 1,048,576-token request + the
-# default slots (~10.5 GiB: 10 KiB a token a rank); memory_floor_gib 4 stays below what is left.
+# default slots (~6 GiB: 5.5 KiB a token a rank at kv_dtype int4); memory_floor_gib 4 stays below what is left.
 memory_free_gib = 6
 
 [model]
 # int8: the attention projections (wq_du, wr_du, gate_attn, wk_dv, wv_dv, wo_ud) and the unembed read an INT8 group-32
-#   copy (fp16 scale a 32-input group, made at load) on every step (no bf16 copy kept). This engine's one step below
-#   the checkpoint's precision (README); false = bf16 everywhere.
-# kv_fp8: the K/V cache in FP8 E4M3 with unit scale (vLLM's Inkling-2 option); false = bf16 (twice the bytes a token:
-#   1M tokens then do not fit beside the weights).
+#   copy (fp16 scale a 32-input group, made at load) on every step (no bf16 copy kept). A step below
+#   the checkpoint's precision (README; kv_dtype int4 the other); false = bf16 everywhere.
+# kv_dtype: the K/V cache (INK2_MODEL_KV_DTYPE).
+#   "int4" (default, below vLLM's fp8 / bf16 options): the 8 full layers' cached K and V Hadamard-rotated INT4 — per KV
+#     head vector y = H·x (128-point Hadamard / √128), 4-bit codes in groups of 32 with an fp16 scale (amax / 7): 72 B
+#     a head vector, 4.5 KiB a token a rank; the 40 local layers' 1088-row rings stay FP8.
+#   "fp8": FP8 E4M3 with unit scale everywhere (vLLM's Inkling-2 option), 8 KiB a token a rank.
+#   "bf16": bf16 everywhere (vLLM's default), 16 KiB a token a rank (1M tokens then do not fit beside the weights).
 int8 = true
-kv_fp8 = true
+kv_dtype = "int4"
 
 [decode]
 # P684 spec_adapt (patches.def; core/spec.h SpecRule, applied by model/dspark.cc): DSpark draws all 7 drafts of its block

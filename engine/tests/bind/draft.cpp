@@ -99,7 +99,7 @@ struct Group {  // world 1: one instance; world 2: both ranks
 };
 std::vector<std::unique_ptr<Group>> G;
 
-int make(const std::string& mtp, int world, int slots, int ctx_rows, long max_pos) {
+int make(const std::string& mtp, int world, int slots, int ctx_rows, long max_pos, bool kv_fp8) {
   auto g = std::make_unique<Group>();
   for (int rk = 0; rk < world; rk++) {
     auto in = std::make_unique<Inst>();
@@ -107,7 +107,7 @@ int make(const std::string& mtp, int world, int slots, int ctx_rows, long max_po
     if (world > 1) in->comm = std::make_unique<PairComm>(rk, &g->hub);
     DSpark::Init it;
     it.mtp = mtp, it.rank = rk, it.world = world, it.comm = in->comm.get(), it.slots = slots, it.ctx_rows = ctx_rows;
-    it.vocab = kDspVocab, it.s = in->s;
+    it.vocab = kDspVocab, it.s = in->s, it.kv_fp8 = kv_fp8;
     in->d.load(it);
     in->slots = slots;
     in->sp = std::make_unique<Spec>(slots, kDspBlock * slots, kDspDrafts, kDspVocab, in->s);
@@ -230,7 +230,7 @@ torch::Tensor qrow(int h, int rank, int slot, int i) {
 // a cache row (this rank's bytes) of layer l, slot, position
 torch::Tensor cache_row(int h, int rank, int l, int slot, long pos) {
   Inst& in = *G.at(h)->r.at(rank);
-  const size_t row = in.d.row_bytes();
+  const size_t row = dsp_local(l) ? in.d.ring_bytes() / kDspRing : in.d.row_bytes();
   const uint8_t* p = dsp_local(l) ? in.ring[l < kDspFull ? l : l - 1] + slot * in.rstride[0] + (pos % kDspRing) * row
                                   : in.full + slot * in.fstride + pos * row;
   auto t = torch::empty({long(row)}, torch::dtype(torch::kUInt8).device(torch::kCUDA));
@@ -311,7 +311,8 @@ double time_mix(torch::Tensor taps, int iters) {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("make", &make);
+  m.def("make", &make, py::arg("mtp"), py::arg("world"), py::arg("slots"), py::arg("ctx_rows"), py::arg("max_pos"),
+        py::arg("kv_fp8") = false);
   m.def("target", &target);
   m.def("ctx", &ctx);
   m.def("keep", &keep);

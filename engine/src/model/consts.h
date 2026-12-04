@@ -12,7 +12,10 @@
 //            setting (INK2_MODEL_INT8 / cfg.extra int8), not a patch: off = bf16 always.
 //   bf16     attn_sink_proj, k/v_sconv.weight_proj (full layers' dynamic taps), rel_logits_proj, router, embed, norms,
 //            sconv weights — as stored; fp32: attn_res queries (pre-scaled by 4608^-½ at load), router bias.
-//   KV       FP8 e4m3 unit scale (RNE, saturating: vLLM's fp8 KV) by default, bf16 a setting.
+//   KV       a setting ([model] kv_dtype, INK2_MODEL_KV_DTYPE): int4 (default) = the 8 full layers' cached K / V
+//            Hadamard-rotated INT4 (attn.h: H128 / √128 per head vector, symmetric 4-bit codes, an fp16 scale a group
+//            of 32) and the local layers' rings FP8; fp8 = FP8 e4m3 unit scale (RNE, saturating: vLLM's fp8 KV) in
+//            both; bf16 = bf16 in both.
 #pragma once
 #include <cstdint>
 
@@ -52,7 +55,11 @@ inline constexpr int stack_slot(int i) { return i / kBlock + 1; }  // the slot l
 
 // ---- caches a rank (docs/model.md "Caches"; all rows addressed by absolute position: a rejected verify row is
 // simply overwritten — commit is a no-op) ------------------------------------------------------------------------------
-constexpr int kKvRowFp8 = 2 * kKR, kKvRowBf16 = 4 * kKR;  // a full layer's row: K[4×128] ‖ V[4×128] (1 KiB / 2 KiB)
+constexpr int kKvRowFp8 = 2 * kKR, kKvRowBf16 = 4 * kKR;  // a layer's row: K[4×128] ‖ V[4×128] (1 KiB / 2 KiB)
+// a full layer's INT4 row (attn.h): K codes [4 heads][64 B] ‖ V codes [4][64 B] ‖ scales [4 heads][K 4 ‖ V 4 fp16]
+// = 576 B (72 B a head vector each of K and V)
+constexpr int kKvI4Codes = kHeadDim / 2, kKvI4Scales = 2 * kKvHeadsR * kKvI4Codes;  // 64 B a head vector · at 512
+constexpr int kKvRowInt4 = kKvI4Scales + kKvHeadsR * 16;                            // 576
 constexpr int kSpecRows = 64;                              // rows of one sequence a verify / decode-kind step at most
 constexpr int kLocalRing = kWindow + kSpecRows;            // local layers: ring rows a slot (row = pos mod kLocalRing)
 constexpr int kConvRing = 3 + kSpecRows + 1;               // sconv inputs: ring rows a slot (row = pos mod kConvRing)

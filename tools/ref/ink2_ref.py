@@ -31,10 +31,15 @@ rank's down partial per slot rounded to bf16, its 8 slots summed in fp32 → bf1
 Options of this engine (CLAUDE.md §1 exception): --int8 attention projections (wq_du, wk_dv, wv_dv, wr_du, gate_attn,
 wo_ud) and unembed through the INT8 g32 copy (scale = fp16(amax/127) per 32 consecutive K of a row, q = clamp(rint(w /
 scale), ±127); weight used = q·scale in fp32); --kv-fp8 the KV cache as unit-scale fp8 e4m3 (vLLM's Inkling2 FP8 KV:
-fp32 → e4m3 RNE, saturating at ±448; no scale).
+fp32 → e4m3 RNE, saturating at ±448; no scale); --kv-int4 the engine's default kv_dtype int4 (engine/src/kernels/attn/
+attn.h "INT4"): the local layers' K / V fp8 as --kv-fp8, the full layers' K / V Hadamard-rotated INT4 — per KV head
+vector y = H·x (H = the 128-point Sylvester Hadamard / √128 as butterfly stages of index bits 0 … 6 in order, fp32,
+then × fp32(128^-½)), groups of 32: scale = fp16(amax / 7), code = clamp(rint(y / scale), ±7), cached value
+bf16(code · scale) (rotated); the full layers' q is bf16(H · bf16(q)), and the row's o = H · (Σ bf16(p) · (Hv)) before
+/ l, the gate and the sink (the dump's full-layer k / v taps are the rotated cached values).
 
   python3 tools/ref/ink2_ref.py --model <ckpt> --prompts <prompts.json> --out <dir> [--names a,b] [--decode N]
-                                [--int8] [--kv-fp8] [--tp 1|2] [--layers N] [--kl-ref <bf16 dump dir>]
+                                [--int8] [--kv-fp8 | --kv-int4] [--tp 1|2] [--layers N] [--kl-ref <dump dir>]
                                 [--vision <dir>]
 Images (--vision, vLLM nvidia/model.py:722-736): a prompt holding image pad ids (200054) takes the rows 'final' of
 <dir>/<name>.safetensors (tools/ref/ink2_vision_ref.py, in pad order) at those positions as they are (no embed_norm);
@@ -50,7 +55,7 @@ the last 32):
     mlp_in [P, H] · router [P, 384] fp32 (logits) · experts [T, 8] int16 (slot order) · expert_w [P, 8] fp32 · moe [P, H]
     (all-reduced) · mlp_conv [P, H] (bf16 y) · partial [P, H] (the running block after the layer)
   mix_out [P, S] · hidden [P, H] · logits [P, 200058] fp32 (soft-capped) · top_ids / top_vals [T, 8] · greedy [N] int32
-  (metadata: int8, kv_fp8, tp)
+  (metadata: int8, kv_fp8, kv_dtype, tp)
 and prints the prompt's NLL per token, next-token accuracy, time and memory peak. With --kl-ref: KL(bf16 dump ‖ this run)
 of the final logits per position and the greedy agreement."""
 import argparse
@@ -77,7 +82,8 @@ P = "model.llm."
 EOS = 200006
 IMAGE_PAD = 200054
 INT8_LINEARS = ("wq_du", "wk_dv", "wv_dv", "wr_du", "gate_attn", "wo_ud")
-OPT = argparse.Namespace(int8=False, kv_fp8=False, tp=2, moe_split="tp")
+OPT = argparse.Namespace(int8=False, kv_fp8=False, kv_int4=False, tp=2, moe_split="tp")
+HS = 128 ** -0.5  # fp32(128^-½) once a tensor (torch.tensor(HS, dtype=F32))
 
 
 # ---------------------------------------------------------------------------------------------------------- checkpoint
@@ -308,9 +314,43 @@ def sconv_dynamic(hist, x, static_w, dyn, p0, nkv):
     return (acc + x.float()) * torch.tensor((2 * W + 1) ** -0.5, dtype=F32)
 
 
-def kv_store(y):
-    """The cached value of an fp32 K / V row: bf16 (KV dtype auto), or --kv-fp8 unit-scale e4m3 (RNE, saturating)."""
-    if OPT.kv_fp8:
+def had(x):
+    """H · x over the last dim (128): the Sylvester butterfly, stages of index bits 0, 1, …, 6 in order ((a, b) → (a + b,
+    a − b), fp32 each), then × fp32(128^-½) — the engine's order (attn.h INT4), so the INT4 codes are bit-equal."""
+    sh, x = x.shape, x.float()
+    h = 1
+    while h < 128:
+        y = x.reshape(-1, 128 // (2 * h), 2, h)
+        a, b = y[:, :, 0], y[:, :, 1]
+        x = torch.stack((a + b, a - b), 2).reshape(sh)
+        h *= 2
+    return x * torch.tensor(HS, dtype=F32, device=x.device)
+
+
+def kv4_quant(x):
+    """fp32 head vectors [..., 128] → (codes [..., 128] fp32 in −7 … 7, scales fp16 [..., 4]) of y = H·x: groups of 32,
+    scale = fp16_rn(amax ⊘ 7), code = clamp(rint(y ⊘ scale), −7, 7), 0 where the scale is 0 (true divisions by tensors)."""
+    y = had(x).reshape(*x.shape[:-1], 4, 32)
+    am = y.abs().amax(-1, keepdim=True)
+    sc = (am / torch.full_like(am, 7.0)).half()
+    s32 = sc.float()
+    pos = s32 > 0
+    code = torch.where(pos, torch.round(y / torch.where(pos, s32, torch.ones_like(s32))).clamp(-7.0, 7.0),
+                       torch.zeros_like(y))
+    return code.reshape(x.shape), sc[..., 0]
+
+
+def kv4_deq(code, sc):
+    """the read-back: bf16_rn(code · scale) (the fp32 product is exact), still rotated"""
+    return (code.reshape(*code.shape[:-1], 4, 32) * sc.float()[..., None]).to(BF).float().reshape(code.shape)
+
+
+def kv_store(y, full=False):
+    """The cached value of an fp32 K / V row [T, heads, 128]: bf16 (KV dtype auto), --kv-fp8 unit-scale e4m3 (RNE,
+    saturating), --kv-int4: full layers the rotated INT4 read-back, local layers e4m3."""
+    if OPT.kv_int4 and full:
+        return kv4_deq(*kv4_quant(y))
+    if OPT.kv_fp8 or OPT.kv_int4:
         return y.clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float()
     return bf(y).float()
 
@@ -366,13 +406,15 @@ def attention(cfg, w, L, xs, pos, st, tp):
     kh = l2clip(kb.float().view(T, NKV, D), cfg.QK_CLIP)
     vf = vb.float().view(T, NKV, D)
     vh = vf * torch.rsqrt(vf.pow(2).sum(-1, keepdim=True) / D + cfg.EPS)
-    st.k[L][p0:p1], st.v[L][p0:p1] = kv_store(kh), kv_store(vh)
+    st.k[L][p0:p1], st.v[L][p0:p1] = kv_store(kh, not local), kv_store(vh, not local)
+    i4 = OPT.kv_int4 and not local  # the rotated space (attn.h INT4)
     # q / r: scale, L2 clip, (full) round then × tau
     qc = l2clip(q.float().view(T, NH, D) * w("attn.q_l2_clip.scale").float(), cfg.QK_CLIP)
     rc = l2clip(r.float().view(T, NH, DR) * w("attn.rel_l2_clip.scale").float(), cfg.REL_CLIP)
     if tau is not None:
         qc, rc = bf(qc).float() * tau[:, None, None], bf(rc).float() * tau[:, None, None]
     qc, rc = bf(qc), bf(rc)
+    qk = bf(had(qc)) if i4 else qc  # the query the scores take: H · bf16(q) on INT4 full layers
     ext = cfg.WIN if local else cfg.EXT_FULL
     rel = bf(torch.einsum("thj,je->the", rc.float(), w("attn.rel_logits_proj.proj").float()))     # [T, NH, ext]
     # attention over keys [0, p1) with the relative bias and the sink
@@ -383,7 +425,7 @@ def attention(cfg, w, L, xs, pos, st, tp):
     j = torch.arange(p1, device=DEV)
     for a in range(0, T, 128):
         b = min(T, a + 128)
-        qq = qc[a:b].float().view(b - a, NKV, G, D)
+        qq = qk[a:b].float().view(b - a, NKV, G, D)
         s = torch.einsum("tngd,knd->tngk", qq, Kc).reshape(b - a, NH, p1) * torch.tensor(D ** -0.5, dtype=F32)
         dist = pos[a:b, None] - j[None, :]                                                         # [t, k]
         inside = (dist >= 0) & (dist < ext)
@@ -397,7 +439,8 @@ def attention(cfg, w, L, xs, pos, st, tp):
         e = torch.exp(s - m)
         l_ = e.sum(-1)
         # P rounded to bf16 for the P·V product only, as vLLM's kernel (attention_sm90.py); l from the fp32 weights
-        o[a:b] = torch.einsum("tngk,knd->tngd", bf(e).float().view(b - a, NKV, G, p1), Vc).reshape(b - a, NH, D) / l_[..., None]
+        ob = torch.einsum("tngk,knd->tngd", bf(e).float().view(b - a, NKV, G, p1), Vc).reshape(b - a, NH, D)
+        o[a:b] = (had(ob) if i4 else ob) / l_[..., None]
         lse[a:b] = m[..., 0] + torch.log(l_)
     res = o * sigm(gate.float().view(T, NH, D))
     res = bf(res * sigm(lse - sink.float())[..., None]).view(T, NH * D)
@@ -644,6 +687,8 @@ def main():
     ap.add_argument("--decode", type=int, default=16, help="greedy-decode N tokens after the prompt (with caches)")
     ap.add_argument("--int8", action="store_true", help="attention projections + unembed through the INT8 g32 copy")
     ap.add_argument("--kv-fp8", action="store_true", help="KV cache as unit-scale fp8 e4m3")
+    ap.add_argument("--kv-int4", action="store_true", help="the engine's kv_dtype int4: full layers' K / V Hadamard INT4, "
+                    "local layers' fp8 e4m3")
     ap.add_argument("--tp", type=int, default=2, choices=(1, 2), help="TP rounding points to emulate")
     ap.add_argument("--moe-split", default="tp", choices=("tp", "ep"),
                     help="TP2 expert split: tp = intermediate halves (the engine), ep = experts halves (vLLM)")
@@ -653,8 +698,11 @@ def main():
     ap.add_argument("--vision", default="", help="dir of <name>.safetensors tower dumps (ink2_vision_ref.py): their "
                     "'final' rows replace the embeddings at the image pad positions (id 200054)")
     a = ap.parse_args()
-    OPT.int8, OPT.kv_fp8, OPT.tp, OPT.moe_split = a.int8, a.kv_fp8, a.tp, a.moe_split
-    print(f"[ref] int8 {OPT.int8} · kv_fp8 {OPT.kv_fp8} · tp {OPT.tp} · moe split {OPT.moe_split}", flush=True)
+    if a.kv_fp8 and a.kv_int4:
+        raise SystemExit("--kv-fp8 or --kv-int4, not both")
+    OPT.int8, OPT.kv_fp8, OPT.kv_int4, OPT.tp, OPT.moe_split = a.int8, a.kv_fp8, a.kv_int4, a.tp, a.moe_split
+    kvd = "int4" if a.kv_int4 else "fp8" if a.kv_fp8 else "bf16"
+    print(f"[ref] int8 {OPT.int8} · kv_dtype {kvd} · tp {OPT.tp} · moe split {OPT.moe_split}", flush=True)
     t0 = time.time()
     ck = Ckpt(a.model, a.expert_cache_gb)
     if not a.no_check:
@@ -682,7 +730,8 @@ def main():
         print(f"[ref] {name}: {len(ids)} tokens · {tok.decode(ids, skip_special_tokens=False)!r}", flush=True)
         with torch.no_grad():
             res = run(m, ids, n_layers, a.decode if n_layers == ck.cfg.L else 0, vision=vision)
-        meta = {"int8": str(OPT.int8), "kv_fp8": str(OPT.kv_fp8), "tp": str(OPT.tp), "moe_split": OPT.moe_split}
+        meta = {"int8": str(OPT.int8), "kv_fp8": str(OPT.kv_fp8), "kv_dtype": kvd, "tp": str(OPT.tp),
+                "moe_split": OPT.moe_split}
         if vision is not None:
             meta["vision"] = f"{vision.shape[0]} rows from {os.path.join(a.vision, name + '.safetensors')}"
         save_file({k: v.contiguous() for k, v in res.items()}, os.path.join(a.out, f"{name}.safetensors"), meta)

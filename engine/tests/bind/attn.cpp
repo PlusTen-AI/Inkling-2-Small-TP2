@@ -37,9 +37,10 @@ ink2::AttnW w_of(const std::vector<torch::Tensor>& w, bool full) {
   a.full = full, a.q_scale = B(w[0]), a.r_scale = B(w[1]), a.rel_t = B(w[2]), a.conv_k = B(w[3]), a.conv_v = B(w[4]);
   return a;
 }
-ink2::AttnKv kv_of(const torch::Tensor& table, int page_rows, const torch::Tensor& ring, bool fp8) {
+// fmt: attn.h KvFmt (0 bf16, 1 FP8, 2 INT4; test_attn.py's fp8 True / False = 1 / 0)
+ink2::AttnKv kv_of(const torch::Tensor& table, int page_rows, const torch::Tensor& ring, int fmt) {
   ink2::AttnKv kv;
-  kv.fp8 = fp8;
+  kv.fmt = fmt;
   if (table.defined() && table.numel()) {
     TORCH_CHECK(table.dtype() == torch::kInt64 && table.dim() == 2);
     kv.pages.table = reinterpret_cast<const uint8_t* const*>(table.data_ptr());
@@ -66,8 +67,8 @@ torch::Tensor rel_prep(torch::Tensor proj) {
 
 void prologue(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, std::vector<torch::Tensor> io,
               std::vector<torch::Tensor> w, bool full, torch::Tensor table, int page_rows, torch::Tensor ring,
-              torch::Tensor conv, torch::Tensor qo, torch::Tensor ro, torch::Tensor kvw, int kind, bool fp8) {
-  ink2::attn_prologue(rows_of(pos, slot, seq), in_of(io), w_of(w, full), kv_of(table, page_rows, ring, fp8),
+              torch::Tensor conv, torch::Tensor qo, torch::Tensor ro, torch::Tensor kvw, int kind, int fmt) {
+  ink2::attn_prologue(rows_of(pos, slot, seq), in_of(io), w_of(w, full), kv_of(table, page_rows, ring, fmt),
                       conv_of(conv), B(qo), L(qo), B(ro), L(ro), U(kvw), ink2::AttnKind(kind), st());
 }
 
@@ -75,17 +76,26 @@ int64_t ws_bytes(int M) { return int64_t(ink2::attn_ws_bytes(M)); }
 
 void core(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, torch::Tensor qc, torch::Tensor rc,
           std::vector<torch::Tensor> io, std::vector<torch::Tensor> w, bool full, torch::Tensor table, int page_rows,
-          torch::Tensor ring, torch::Tensor kvw, torch::Tensor ws, torch::Tensor y, int kind, bool fp8) {
+          torch::Tensor ring, torch::Tensor kvw, torch::Tensor ws, torch::Tensor y, int kind, int fmt) {
   ink2::attn_core(rows_of(pos, slot, seq), B(qc), L(qc), B(rc), L(rc), in_of(io), w_of(w, full),
-                  kv_of(table, page_rows, ring, fp8), U(kvw), ws.numel() ? ws.data_ptr() : nullptr, B(y), L(y),
+                  kv_of(table, page_rows, ring, fmt), U(kvw), ws.numel() ? ws.data_ptr() : nullptr, B(y), L(y),
                   ink2::AttnKind(kind), st());
 }
 
 void ring_store(torch::Tensor pos, torch::Tensor slot, torch::Tensor seq, std::vector<torch::Tensor> io,
                 std::vector<torch::Tensor> w, bool full, torch::Tensor ring, torch::Tensor conv, torch::Tensor kvw,
-                bool fp8) {
-  ink2::attn_ring_store(rows_of(pos, slot, seq), in_of(io), w_of(w, full), kv_of({}, 0, ring, fp8), conv_of(conv),
+                int fmt) {
+  ink2::attn_ring_store(rows_of(pos, slot, seq), in_of(io), w_of(w, full), kv_of({}, 0, ring, fmt), conv_of(conv),
                         U(kvw), st());
+}
+
+// x [n][128] fp32 → [n][72] uint8 (the prologue's INT4 store of each vector: codes 64 B ‖ 4 fp16 scales)
+torch::Tensor kv4_quant(torch::Tensor x) {
+  TORCH_CHECK(x.dtype() == torch::kFloat32 && x.is_contiguous() && x.size(-1) == 128);
+  const int n = int(x.numel() / 128);
+  auto o = torch::empty({n, 72}, x.options().dtype(torch::kUInt8));
+  ink2::attn_kv4_quant(x.data_ptr<float>(), n, U(o), st());
+  return o;
 }
 
 // an L2 flush for cold timings: read + write a 64 MiB buffer
@@ -103,6 +113,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("ws_bytes", &ws_bytes);
   m.def("core", &core);
   m.def("ring_store", &ring_store);
+  m.def("kv4_quant", &kv4_quant);
   m.def("flush", &flush);
   m.def("patch", &patch);
 }

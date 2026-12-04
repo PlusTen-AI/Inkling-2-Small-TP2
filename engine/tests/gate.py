@@ -2,11 +2,12 @@
 """gate.py — the correctness gate: the engine (TP=2, both ranks) against the reference forward (tools/ref/ink2_ref.py
 dumps, written from vLLM @71c75dbd), layer by layer. Run through tools/tp2.sh (it appends --rank and --head-ip):
   INK2_TREE=<t> tools/tp2.sh gate python3 engine/tests/gate.py --ref /work/ref/<dir> [--kind prefill|decode]
-      [--int8 0|1] [--kv-fp8 0|1] [--names short,tools,doc_long]
+      [--int8 0|1] [--kv-dtype bf16|fp8|int4] [--names short,tools,doc_long]
 Both ranks make the same calls; the rank that finds the dumps compares (rank 0 = A, where ink2_ref.py writes them) and
 writes <ref>/gate-<name>-<kind>.txt; the other needs only the prompts (<ref>/prompts.json, or --prompts).
 
-Which dump: the engine's settings must be the dump's (its metadata int8 / kv_fp8, tp 2, moe_split tp). With int8 on the
+Which dump: the engine's settings must be the dump's (its metadata int8 / kv_dtype — older dumps: kv_fp8 —, tp 2,
+moe_split tp; --kv-dtype int4 against an ink2_ref.py --kv-int4 dump). With int8 on the
 attention projections and the unembed read their INT8 copy on every step kind (prefill rows: the tiled INT8 GEMM), so
   --kind prefill --int8 1   against an --int8 dump       (prefill kernels, INT8 projections and unembed)
   --kind prefill --int8 0   against a bf16 dump          (prefill kernels, bf16 projections, bf16 unembed)
@@ -61,7 +62,7 @@ ap.add_argument("--prompts", default="", help="prompts.json (default <ref>/promp
 ap.add_argument("--names", default="short,tools,doc_long")
 ap.add_argument("--kind", default="prefill", choices=("prefill", "decode"))
 ap.add_argument("--int8", type=int, default=0)
-ap.add_argument("--kv-fp8", type=int, default=0)
+ap.add_argument("--kv-dtype", default="bf16", choices=("bf16", "fp8", "int4"), help="the engine's model.kv_dtype")
 ap.add_argument("--model", default=f"/models/{names.CKPT}")
 ap.add_argument("--table", default="/work/cache/table.tsv")
 ap.add_argument("--rank", type=int, required=True)
@@ -90,7 +91,8 @@ for n, h in have.items():  # the dump's settings against the engine's
     if h:
         with safe_open(os.path.join(a.ref, f"{n}.safetensors"), "pt") as f:
             md = f.metadata() or {}
-        want = {"int8": str(bool(a.int8)), "kv_fp8": str(bool(a.kv_fp8)), "tp": "2"}
+        md.setdefault("kv_dtype", "fp8" if md.get("kv_fp8") == "True" else "bf16")
+        want = {"int8": str(bool(a.int8)), "kv_dtype": a.kv_dtype, "tp": "2"}
         bad = {k: (md.get(k), v) for k, v in want.items() if md.get(k) != v}
         if bad:
             raise SystemExit(f"{n}: dump settings {md} ≠ the engine's {want}: {bad}")
@@ -103,12 +105,12 @@ if a.vision and not os.path.exists(a.table):  # the vision rows placed (tools/te
 E = ext.load("engine", ext.engine_sources(), log=f"/tmp/build{a.rank}.log", ldflags=ext.ENGINE_LDFLAGS)
 say(f"[gate] rank {a.rank} · engine built · {time.time() - t0:.0f} s · compares: {CMP}")
 cfg = ext.init_cfg(M, a.model, a.table, a.rank, a.head_ip, a.port, 1, 16384, a.max_rows, 512, draft=False)
-cfg["extra"].update(int8=int(a.int8), kv_fp8=int(a.kv_fp8))
+cfg["extra"].update(int8=int(a.int8), kv_dtype=a.kv_dtype)
 facts = E.init(cfg)
 ext.after_init(E, M, draft=False)
 if os.environ.get("INK2_SYNC"):  # 1: synchronize after every stage and name the first failing one (core/stage.h)
     E.sync_mode(int(os.environ["INK2_SYNC"]))
-say(f"[gate] loaded · {time.time() - t0:.0f} s · int8 {facts['int8']} · kv_fp8 {facts['kv_fp8']} · kind {a.kind}")
+say(f"[gate] loaded · {time.time() - t0:.0f} s · int8 {facts['int8']} · kv_dtype {facts['kv_dtype']} · kind {a.kind}")
 TAPN = [n for n, _ in E.tap_names()]
 DT = {"experts": torch.int32, "expert_w": torch.float32}
 
@@ -278,8 +280,9 @@ def vision_case():
     # P: the image prompt
     pj = json.load(open(os.path.join(a.vision, "prompt.json")))
     stg = pj.get("settings") or {}
-    if stg and (bool(stg.get("int8")) != bool(a.int8) or bool(stg.get("kv_fp8")) != bool(a.kv_fp8)):
-        raise SystemExit(f"prompt.json greedy settings {stg} ≠ the engine's int8 {a.int8} kv_fp8 {a.kv_fp8}")
+    skd = stg.get("kv_dtype", "fp8" if stg.get("kv_fp8") else "bf16")
+    if stg and (bool(stg.get("int8")) != bool(a.int8) or skd != a.kv_dtype):
+        raise SystemExit(f"prompt.json greedy settings {stg} ≠ the engine's int8 {a.int8} kv_dtype {a.kv_dtype}")
     ids, pads = pj["ids"], pj["pad_pos"]
     D = load_file(os.path.join(a.vision, pj.get("image", "small.safetensors")))
     T = len(ids)
@@ -362,7 +365,7 @@ for name in NAMES:
     dt = time.time() - t
     say(f"[gate] {name}: A {T} tokens ({a.kind}-kind) · {dt:.2f} s")
     if D is not None:
-        lines.append(f"{name}: {T} tokens · {a.kind}-kind · int8 {a.int8} · kv_fp8 {a.kv_fp8} · step A {dt:.2f} s")
+        lines.append(f"{name}: {T} tokens · {a.kind}-kind · int8 {a.int8} · kv_dtype {a.kv_dtype} · step A {dt:.2f} s")
         lines += layer_lines(tp, D, sel)
         if "logits" in D:
             lg = lgA[:, :VREAL]

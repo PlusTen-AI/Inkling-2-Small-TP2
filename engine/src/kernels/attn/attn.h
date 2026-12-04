@@ -8,7 +8,8 @@
 // One layer, per step (rows = this step's tokens; rows of one sequence are consecutive positions):
 //   attn_prologue   k̃ = SConv_K(kp), ṽ = SConv_V(vp) (static on local layers, dynamic on full layers: taps = caller's
 //                   tk / tv rows), K = L2clip(bf16(k̃)), V = RMS0(bf16(ṽ)) → the cache row (FP8 e4m3 RNE saturating from
-//                   fp32, or bf16); conv inputs → the conv ring; q, r clipped (× τ on full layers) → qo, ro
+//                   fp32, bf16, or on full layers INT4: below); conv inputs → the conv ring; q, r clipped (× τ on full
+//                   layers) → qo, ro (INT4 full layers: qo = bf16(H·q), below)
 //   attn_core       per q head h (KV head h / 6): s_j = (q·k_j)·128^-½ + R[t, t − j] (t − j < 1024, else 0), keys
 //                   j ≤ t (local: j ≥ t − 1023); y = (Σ softmax(s)_j v_j) · σ(g) · σ(lse − sink) → bf16 [M][3072]
 //                   (prefill-kind: final; decode-kind: chunk partials → attn_fold writes y)
@@ -22,6 +23,15 @@
 //   K            n = Σk̃² (fixed order); ‖k‖ = n > 0 ? n · rsqrt.approx(n) : 0;  k = k̃ · min(22.627417 ⊘ (‖k‖ + 1e-6), 1)
 //   V            v = ṽ · rsqrt.approx(Σṽ² ⊘ 128 + 1e-6)          (⊘ = correctly rounded division)
 //   store        fp8: cvt.rn.satfinite.e4m3 of the fp32 value (vLLM's tl.store into an fp8 cache); bf16: rn
+//   INT4 (kKvInt4, full layers only; the local rings stay FP8). H = the 128-point Sylvester Hadamard / √128
+//                (orthonormal, self-inverse: Hq·Hk = q·k), applied as the butterfly stages of index bits 0, 1, …, 6 in
+//                that order ((a, b) → (a + b, a − b), fp32, each rounded), then × fp32(128^-½). Per KV head vector x
+//                (fp32, after the K clip / V norm): y = H·x; groups of 32 along the 128: scale = fp16_rn(amax ⊘ 7),
+//                code = clamp(rint(y ⊘ scale), −7, 7) (0 when scale = 0), nibble = code + 8 (byte b of a head's 64 B:
+//                dims 2b low, 2b + 1 high); read back as bf16_rn(code · scale) (the fp32 product is exact).
+//                q of a full layer: qo = bf16(H·bf16(q)) (once a row, in the prologue); the core works in the rotated
+//                space (scores = Hq·(Hk), o = Σ bf16(p)·(Hv)) and the row's o is multiplied by H once (prefill-kind: the
+//                core's out step, decode-kind: the fold, after the chunks' sum) before ⊘ l, the gate and the sink
 //   q / r        x = fp32(q)·fp32(scale); x · min(θ ⊘ (‖x‖ + 1e-6), 1) → (full: bf16, then · τ) → bf16
 //   τ            1 + 0.1 · logf( max(fp32(pos + 1) · 2^-13, 1) )          (full layers only; K never scaled)
 //   R            R[t, d] = bf16( r_t · P[:, d] ) — a bf16 MMA (k = 16, fp32 accumulate), like vLLM's tl.dot; computed
@@ -91,7 +101,10 @@ struct AttnW {
   const bf16* conv_v = nullptr;
 };
 
-// A layer's K/V rows: row = K[4 heads][128] ‖ V[4 heads][128], FP8 e4m3 unit scale (1 KiB) or bf16 (2 KiB).
+enum KvFmt : int { kKvBf16 = 0, kKvFp8 = 1, kKvInt4 = 2 };  // a layer's cache rows ([model] kv_dtype)
+
+// A layer's K/V rows: row = K[4 heads][128] ‖ V[4 heads][128], FP8 e4m3 unit scale (1 KiB) or bf16 (2 KiB); full layers
+// also INT4 (576 B: K codes [4][64 B] ‖ V codes [4][64 B] ‖ scales [4 heads][K 4 ‖ V 4 fp16], consts.h kKvRowInt4).
 //   full:  paged positional rows (core/cache.h PageView, split 1, ratio 1, row = the row bytes)
 //   local: a ring a slot — slot s, position p → ring + s·ring_stride + (p mod kLocalRing)·row (kLocalRing = 1024 + 64 ≥
 //          the window + the rows one step can reject: a rejected row never lands on a row the next step still reads)
@@ -99,8 +112,10 @@ struct AttnKv {
   PageView pages;
   uint8_t* ring = nullptr;
   long long ring_stride = 0;  // bytes
-  bool fp8 = true;
-  __host__ __device__ int row_bytes() const { return fp8 ? kKvRowFp8 : kKvRowBf16; }
+  int fmt = kKvFp8;  // KvFmt (kKvInt4: full layers only)
+  __host__ __device__ int row_bytes() const {
+    return fmt == kKvInt4 ? kKvRowInt4 : fmt == kKvFp8 ? kKvRowFp8 : kKvRowBf16;
+  }
 };
 
 // The layer's K / V conv-input rings (bf16): slot s, position p → k + s·ld_slot + (p mod R)·ld_row (v likewise; in the
@@ -141,5 +156,9 @@ void attn_core(const AttnRows& rows, const bf16* qc, long ldqc, const bf16* rc, 
 // kvw; both kinds: the last 3 positions' conv inputs from in.k / in.v).
 void attn_ring_store(const AttnRows& rows, const AttnIn& in, const AttnW& w, const AttnKv& kv, const AttnConv& conv,
                      const uint8_t* kvw, cudaStream_t s);
+
+// Tests (engine/tests/test_kv4.py): n head vectors x [n][128] fp32 → their INT4 storage as the prologue writes it, one
+// 72-B record a vector (codes 64 B ‖ 4 fp16 scales)
+void attn_kv4_quant(const float* x, int n, uint8_t* out, cudaStream_t s);
 
 }  // namespace PLUS_NS

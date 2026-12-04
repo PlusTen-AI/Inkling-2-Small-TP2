@@ -562,7 +562,8 @@ def add_greedy(model, out, dump_path):
     g = d["greedy"].tolist()
     pj.update(greedy=g, greedy_text=tok.decode(g, skip_special_tokens=False),
               last_top_ids=d["top_ids"][-1].tolist(), last_top_vals=d["top_vals"][-1].tolist(),
-              settings={"int8": md.get("int8") == "True", "kv_fp8": md.get("kv_fp8") == "True",
+              settings={"int8": md.get("int8") == "True",
+                        "kv_dtype": md.get("kv_dtype", "fp8" if md.get("kv_fp8") == "True" else "bf16"),
                         "tp": int(md.get("tp", 0)), "moe_split": md.get("moe_split")})
     json.dump(pj, open(path, "w"))
     print(f"[prompt] greedy {len(g)} tokens {g} · {pj['greedy_text']!r} · settings {pj['settings']}", flush=True)

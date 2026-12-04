@@ -73,10 +73,16 @@ def draft_args(S):
 
 
 def init_extra(S):
-    """init's cfg.extra: [model] int8 (INT8 g32 copies of the attention projections and the unembed) and kv_fp8 (FP8
-    K/V), as 1 / 0."""
-    md = (S or {}).get("model", {})  # tests pass S = None (engine/tests/ext.py init_cfg): the defaults
-    return {"int8": int(bool(md.get("int8", True))), "kv_fp8": int(bool(md.get("kv_fp8", True)))}
+    """init's cfg.extra: [model] int8 (INT8 g32 copies of the attention projections and the unembed, 1 / 0) and
+    kv_dtype (the K/V cache: int4, fp8 or bf16)."""
+    if S is None:  # tests (engine/tests/ext.py init_cfg): the defaults < serve.local.toml < INK2_MODEL_KV_DTYPE etc.
+        import settings  # (server/settings.py, stdlib only)
+        S = settings.load()
+    md = S.get("model", {})
+    kd = str(md.get("kv_dtype", "int4"))
+    if kd not in ("int4", "fp8", "bf16"):
+        raise ValueError(f"model.kv_dtype {kd!r}: int4, fp8 or bf16")
+    return {"int8": int(bool(md.get("int8", True))), "kv_dtype": kd}
 
 
 # MODEL: memory per rank (the start check in main.py; tests/mem_report.py groups the weights by MEM_GROUPS).
@@ -96,8 +102,10 @@ ENGINE_GIB = 97.3
 VISION_GIB = 0.72
 CHUNK_GIB = 1.5     # + this much per 4096 chunk rows above 4096: activations 0.93 (the attn_res stack 0.32, the drafter's
 #                    7 taps 0.25, the rest 0.36), MoE scratch 0.38 (P2720: bf16 slot outputs at prefill), RDMA staging 0.14
-TOKEN_BYTES = 10240  # a token on one rank: 8 full layers × 4 KV heads × 128 × (K + V) FP8 + the drafter's full layer bf16 (2 KiB)
-# a slot's fixed state on one rank (114.75 MiB): local K/V rings 40 layers × 1088 rows × 1 KiB + sconv rings 48 × 68 rows
+# a token on one rank at the default kv_dtype int4: 8 full layers × 4 KV heads × (K + V) × 72 B (64 B of INT4 codes + 4
+# fp16 scales a head vector) = 4.5 KiB + the drafter's full layer FP8 (1 KiB). (kv_dtype fp8: 8 KiB + 1; bf16: 16 + 2)
+TOKEN_BYTES = 8 * 4 * 2 * 72 + 1024
+# a slot's fixed state on one rank (114.75 MiB): local K/V rings (FP8 at int4 / fp8) 40 layers × 1088 rows × 1 KiB + sconv rings 48 × 68 rows
 # × (K‖V 2 KiB + attention out 9 KiB + MoE out 9 KiB) + the drafter's 4 local rings × 1088 × 2 KiB
 SLOT_BYTES = 40 * 1088 * 1024 + 48 * 68 * (2048 + 2 * 9216) + 4 * 1088 * 2048
 MEM_GROUPS = []     # [(label, (tensor_table block names, ...)), ...]
@@ -115,8 +123,9 @@ SHARED = {}
 # 0 = not checked.
 # the rank's engine at the default 8192-row chunk (engine_gib 103.2) + 4 slots' state 0.45 + one 1M-token request's
 # caches 10.0 ≈ 114 (server.memory_free_gib comes on top: main.py)
-# 12-03 after the INT8-only attention: engine ~98.8 at chunk 8192 + the vision tower + slots 0.45 + one 1M request 10.0
-NEED_MEM_GIB = int(-(-(98.8 + VISION_GIB + 0.45 + 10.0) // 1))
+# 12-03 after the INT8-only attention: engine ~98.8 at chunk 8192 + the vision tower + slots 0.45 + one 1M request
+# (TOKEN_BYTES: 5.5 GiB at the default INT4 KV + FP8 drafter KV)
+NEED_MEM_GIB = int(-(-(98.8 + VISION_GIB + 0.45 + 1048576 * TOKEN_BYTES / 2**30) // 1))
 # MODEL: the checkpoint's weight files, shell globs in its folder (./start.sh: the checkpoint's fingerprint — a shard in
 # a subfolder adds its glob, e.g. "tensors/*.safetensors").
 WEIGHT_GLOBS = ("*.safetensors",)

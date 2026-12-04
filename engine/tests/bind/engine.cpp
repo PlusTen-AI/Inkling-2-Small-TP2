@@ -106,16 +106,21 @@ py::dict init(const py::dict& cfg) {
   c.model_dir = k.model, c.table = k.table, c.rank = k.rank, c.world = k.world, c.head_ip = k.head_ip, c.port = k.port;
   c.slots = k.slots, c.ctx = k.ctx, c.max_rows = k.max_rows, c.logit_rows = k.logit_rows, c.kv_pool = k.pool;
   c.draft = k.draft;
-  // cfg.extra (server/model.py init_extra): the INT8 linears and the FP8 KV are settings (default on)
+  // cfg.extra (server/model.py init_extra): the INT8 linears (default on) and the KV format (kv_dtype, default int4)
   c.int8 = k.get("int8", "1") != "0" && k.get("int8", "1") != "False";
-  c.kv_fp8 = k.get("kv_fp8", "1") != "0" && k.get("kv_fp8", "1") != "False";
+  const std::string kd = k.get("kv_dtype", "int4");
+  if (kd != "int4" && kd != "fp8" && kd != "bf16") qlog::fail("init", "kv_dtype %s (int4, fp8 or bf16)", kd.c_str());
+  c.kv_dtype = kd == "int4" ? 2 : kd == "fp8" ? 1 : 0;
+  // tests only (spec_cal.py --dsp-kv): the drafter's full-layer KV format apart from kv_dtype (the server never sets it)
+  if (!k.get("dsp_kv_fp8", "").empty()) c.dsp_kv_fp8 = k.get("dsp_kv_fp8", "") != "0" ? 1 : 0;
   {
     py::gil_scoped_release nogil;
     E = std::make_unique<Engine>(c);
     g_pen.assign(k.slots, PenSeen{nullptr, nullptr, nullptr});
   }
   py::dict f = ifb::facts(k.world, kVocab, kSpecRows, c.draft ? kDspDrafts : 0);
-  f["int8"] = c.int8, f["kv_fp8"] = c.kv_fp8, f["vocab_real"] = kVocabReal;
+  f["int8"] = c.int8, f["kv_dtype"] = kd, f["vocab_real"] = kVocabReal;
+  f["dsp_row_bytes"] = E->dsp_row_bytes();
   // the vision tower (model/vision.h): image tokens a vision_encode call, its device GiB a rank beside the text engine
   const Vision* v = E->vision();
   f["vision"] = v != nullptr;
@@ -438,6 +443,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   // gate (engine/tests/gate.py): rows of the next steps whose stages are kept · the kept stages · their names
   m.def("set_taps", [](const std::vector<int>& rows) { E->set_taps(rows); }, nogil());
   m.def("taps", &taps);
+  m.def("dsp_rows", [](int slot, long p0, int n) {  // the drafter's full-layer rows (uint8 [n][row bytes], host)
+    auto t = torch::empty({n, long(E->dsp_row_bytes())}, torch::dtype(torch::kUInt8));
+    E->dsp_rows(slot, p0, n, t.data_ptr());
+    return t;
+  });
   // vision (model/vision.h): vision_put rank 0 directly; vision_encode / vision_stage / set_input_embeds mirrored
   m.def("vision_put", &vision_put, py::arg("pixels"));
   m.def("vision_encode", &vision_encode, py::arg("grid"));
