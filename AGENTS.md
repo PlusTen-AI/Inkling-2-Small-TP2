@@ -164,9 +164,8 @@ Tell the person:
   at that start; the old tag stays until the person removes it (`docker image ls ink2-plus` on both machines).
 - **Precision:** `[model] int8 = false` in `serve.local.toml`, then `./start.sh restart`: the attention projections
   and the unembed in bf16 on every step (the checkpoint's precision; a decode step reads more bytes).
-  `[model] kv_dtype = "fp8"` (vLLM's FP8 KV, ~1.8x the bytes of the default INT4) or `"bf16"` (1M tokens then do
-  not fit). Change these only
-  when the person asks.
+  `[model] kv_dtype = "fp8"` (vLLM's FP8 K/V: 9 KiB a token against the default INT4's 5.5, a pool of ~1.2M tokens
+  instead of ~2.0M) or `"bf16"` (1M tokens then do not fit). Change these only when the person asks.
 - **Remove:** `./stop.sh`, then on both machines `docker rmi` the `ink2-plus` tags and delete the repo folder (its
   `.work/` holds the build and logs). Ask before deleting the checkpoint.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),
