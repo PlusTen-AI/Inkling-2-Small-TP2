@@ -27,16 +27,15 @@ checkpoint is taken on purpose and can be switched off: the attention projection
 ┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
 │ Inkling-2-Small on 2x DGX Spark · 131K-token context             │            plus 1.1.0 │
 ├──────────────────────────────────────────────────────────────────┼───────────────────────┤
-│ one agent writing                                                │            50.6 tok/s │
-│   code · JSON · counting                                         │   70 · 67 · 135 tok/s │
-│ four agents at once, total                                       │            90.9 tok/s │
-│   code · JSON · counting                                         │ 127 · 141 · 230 tok/s │
-│ reading a 128K prompt                                            │    2,055 tok/s · 63 s │
+│ one agent writing                                                │            51.0 tok/s │
+│   code                                                           │              69 tok/s │
+│ four agents at once, total                                       │            94.7 tok/s │
+│   code                                                           │             140 tok/s │
+│ reading a 128K prompt                                            │    2,057 tok/s · 63 s │
 │ an agent's next turn after a tool result                         │  7.4 s to first token │
-│ rewriting a file with one edit (copy drafts)                     │             196 tok/s │
 │ context a request · in the shared KV pool (6 GiB kept free)      │     1,048,576 · ~2.0M │
 └──────────────────────────────────────────────────────────────────┴───────────────────────┘
-  server/bench_lite.py · effort high · default sampling (T 1.0, top_p 1) · seed 1 · INT8 and FP8 KV on (engine 1.0.0)
+  server/bench_lite.py · effort high · default sampling (T 1.0, top_p 1) · seed 1 · INT8 and INT4 KV on
 ```
 
 ```sh
@@ -129,10 +128,10 @@ rule rejects), numeric `reasoning_effort` values (named levels only).
 
 ## Performance
 
-Measured on one pair (2026-12-04, engine 1.0.0) with `server/bench_lite.py`: a 131K-token context (the checkpoint's
+Measured on one pair (2026-12-04, engine 1.1.0) with `server/bench_lite.py`: a 131K-token context (the checkpoint's
 model card and chat template, repeated), effort high (not sent: the model's default 0.9), default sampling (T 1.0,
 top_p 1), seed 1, answers written to their end (8,192 tokens at most); served defaults (4 slots, DSpark 7 drafts, copy
-drafts on, INT8 and FP8 KV on). Decode is tokens written after the first over the writing time.
+drafts on, INT8 and INT4 KV on). Decode is tokens written after the first over the writing time.
 
 The summary is at the top. In detail:
 
@@ -140,9 +139,7 @@ The summary is at the top. In detail:
 ┌──────────────────────────────────────────────────────────────────────┬─────────┬─────────┐
 │ 1 and 4 at once                                                      │       1 │       4 │
 ├──────────────────────────────────────────────────────────────────────┼─────────┼─────────┤
-│ decode, total tok/s                                                  │    50.6 │    90.9 │
-│ prefill, total tok/s (cold 128K prompts)                             │   2,021 │   2,053 │
-│ slowest first token                                                  │  64.5 s │ 254.1 s │
+│ decode, total tok/s                                                  │    51.0 │    94.7 │
 └──────────────────────────────────────────────────────────────────────┴─────────┴─────────┘
 ```
 
@@ -153,20 +150,18 @@ the model kept):
 ┌────────────────────────────────────────────┬───────────┬──────────┬───────────┬──────────┐
 │ decode by item, tok/s                      │ 1 at once │ accepted │ 4 at once │ accepted │
 ├────────────────────────────────────────────┼───────────┼──────────┼───────────┼──────────┤
-│ coding                                     │      69.5 │      71% │     127.3 │      73% │
-│ JSON                                       │      67.4 │      71% │     140.7 │      78% │
-│ counting                                   │     135.2 │      84% │     230.3 │      91% │
+│ coding                                     │      68.7 │      70% │     140.1 │      72% │
 └────────────────────────────────────────────┴───────────┴──────────┴───────────┴──────────┘
 ```
 
 Prefill (cold prompts, read one at a time):
 
-- 131K tokens: 63.5 s to the first token (2,055 tok/s).
+- 131K tokens: 63.4 s to the first token (2,057 tok/s).
 - 999K tokens (the 1M needle check, 2026-12-04, engine 1.1.0, all three facts found): 1,176 s (849 tok/s).
 - Prompts are read one at a time in 8,192-row chunks; requests that are decoding run a round between chunks.
 - A conversation that continues at 130K tokens with 10,928 new ones (92 % of the prompt reused) gets its first token
-  in 7.4 s.
-- Copy drafts: a file rewritten with one edit (an 8 KB Python file in the prompt, one default changed) is written at
+  in 7.35 s.
+- Copy drafts (engine 1.0.0): a file rewritten with one edit (an 8 KB Python file in the prompt, one default changed) is written at
   196 tok/s alone (5,602 of its 6,189 tokens from copy rounds); 4 at once 182 tok/s total (copy rounds run only while
   a request decodes alone).
 
