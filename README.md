@@ -59,7 +59,7 @@ ranks), text out.
 
 - **The checkpoint's precision, with two stated exceptions.** The routed experts run as Mia's AI Lab stored them (EXL3,
   2.55 bpw on average, A16); the router, norms, short convolutions, block-residual queries and the rest run in their
-  stored bf16 / fp32. **The exception:** on every step the attention projections (`wq_du`, `wr_du`, `gate_attn`,
+  stored bf16 / fp32. **The first exception:** on every step the attention projections (`wq_du`, `wr_du`, `gate_attn`,
   `wk_dv`, `wv_dv`, `wo_ud`) and the unembed read an INT8 group-32 copy made at load — below the checkpoint's bf16
   (prompt rows through a tiled INT8 GEMM with decode's per-row bits; no bf16 copy kept). It is a setting, on by default:
   `[model] int8 = false` runs everything as stored. **A second exception:** the 8 full-attention layers' K/V cache is
@@ -139,22 +139,12 @@ model card and chat template, repeated), effort high (not sent: the model's defa
 top_p 1), seed 1, answers written to their end (8,192 tokens at most); served defaults (4 slots, DSpark 7 drafts, copy
 drafts on, INT8 and INT4 KV on). Decode is tokens written after the first over the writing time.
 
-The summary is at the top. In detail:
-
-```
-┌──────────────────────────────────────────────────────────────────────┬─────────┬─────────┐
-│ 1 and 4 at once                                                      │       1 │       4 │
-├──────────────────────────────────────────────────────────────────────┼─────────┼─────────┤
-│ decode, total tok/s                                                  │    51.0 │    94.7 │
-└──────────────────────────────────────────────────────────────────────┴─────────┴─────────┘
-```
-
-Decode depends on how predictable the text is (the same 131K-token context, answers to their end; accepted = drafts
-the model kept):
+- Writing (an answer to its end on the 131K-token context): 51.0 tok/s alone, 94.7 tok/s in total with 4 at once.
+- Coding (the bench's coding task on the same context; accepted = drafts the model kept):
 
 ```
 ┌────────────────────────────────────────────┬───────────┬──────────┬───────────┬──────────┐
-│ decode by item, tok/s                      │ 1 at once │ accepted │ 4 at once │ accepted │
+│ decode, tok/s                              │ 1 at once │ accepted │ 4 at once │ accepted │
 ├────────────────────────────────────────────┼───────────┼──────────┼───────────┼──────────┤
 │ coding                                     │      68.7 │      70% │     140.1 │      72% │
 └────────────────────────────────────────────┴───────────┴──────────┴───────────┴──────────┘
@@ -365,17 +355,21 @@ defaults. The base implementation always stays; a patch adds a variant and has a
 arithmetic must be bitwise equal to the base (patch_check); the drafting ones change only the drafts or how many are
 verified, never the output distribution. Prefill kernels that sum in their own order pass the reference gate instead.
 Numbers are one list across the plus engines (common 1–999, formats 1000s, blocks 2000s, drafters 3000s, model-only
-4000s). The INT8 copies are not a patch but a setting (`[model] int8`).
+4000s). The INT8 copies and the K/V format are settings, not patches (`[model] int8`, `[model] kv_dtype`).
 
 | Patches | What they do |
 | --- | --- |
-| 1, 76–79, 118–120, 131 | Two-rail RDMA all-reduce and all-gathers, their launch order, staging and small-call plan, copy-engine staging |
+| 1, 76, 77, 79, 118–120, 131, 708 | Two-rail RDMA all-reduce and all-gathers, their launch order, staging and small-call plan, copy-engine staging (also after a graph capture) |
 | 4, 13, 61, 98, 114–115, 165, 670–671, 772–773, 900 | Linears: prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, paired and grouped launches, kernel choices from the model's measured table |
 | 16, 19, 168, 230, 684 | Block verification, sparse logits, copy drafts, verify lengths by cost, a stopping rule on one sequence's drafts |
 | 125, 146 | The KV pool, prefix checkpoints |
-| 75, 201, 260–261, 350, 380, 383, 530–531, 672–673 | Step CUDA graphs (cut in parts, more of them cached), prefill in lanes with sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 128 rows a decode step, the frame's side chains and lane all-reduces |
+| 75, 201, 260–261, 350, 380, 383, 530–531, 672–673, 4400 | Step CUDA graphs (cut in parts, more of them cached), prefill in lanes (four for long chunks) with sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 128 rows a decode step, the frame's side chains and lane all-reduces |
+| 2900–2902, 2904, 2905, 2907, 2909 | Attention: decode launch order and prefetch, page lookups a tile, early bias loads; the prefill core's two warp groups taking turns on the tensor cores, its softmax tail and output loads |
+| 2607, 2717, 2720 | MoE router launches for decode and prefill, prefill slot outputs |
+| 751, 3108–3110 | DSpark drafting: inputs as one pinned copy, PDL, context rows, drafts agreed across the ranks |
+| 4402 | The vision tower's rows in lanes |
 
-Off by default (measured, not faster here, or not lossless together with another): 19, 230, 772, 773.
+Off by default (measured, not faster here, or not lossless together with another): 19, 230, 708, 772, 773.
 
 ## Layout
 
