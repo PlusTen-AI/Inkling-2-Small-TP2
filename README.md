@@ -117,22 +117,9 @@ rule rejects), numeric `reasoning_effort` values (named levels only).
 │ EXL3 2.55 bpw · d67aa25               │   191 GiB │     EXL3 · INT8 · INT8 │     0.0086¹ │
 └───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
   experts EXL3 (mcg codebook) 2/2/3, 2/2/4 or 3/3/3 bits a layer (gate/up/down) · attn: INT8 group-32 copies ·
-  head: INT8 copy · `[model] int8 = false`: both bf16 · vision tower bf16 · the rest as stored · KV below
+  head: INT8 copy · `[model] int8 = false`: both bf16 · vision tower bf16 · the rest as stored
   ¹ Mia's AI Lab's measurement of the EXL3 experts. The INT8 copies add 0.0012 (mean; max 0.009, top-1 28 of 28)
     against the same model with bf16 attention and head, measured once on the reference forward (2026-12-03).
-```
-
-```
-┌───────────────────────────────────────┬───────────┬────────────────────────┬─────────────┐
-│ KV cache (8 full layers)              │   a token │          pool · a node │   KL vs fp8 │
-├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
-│ kv_dtype "fp8" (vLLM's FP8 E4M3)      │     9 KiB │                  ~1.2M │        base │
-│ kv_dtype "int4" (default, Hadamard)   │   5.5 KiB │                  ~2.0M │      0.018² │
-└───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
-  a token: on each node, the drafter's full layer (FP8, 1 KiB) included · pool: at memory_free_gib 6
-  ² mean KL of the final logits, INT4 KV against FP8 KV, the same model, on the reference forward (2026-12-04; three
-    prompts: 0.0041 · 0.0254 · 0.0168, top-1 0.96 · 0.96 · 0.92); greedy tokens identical. Hadamard INT4: each KV
-    head's K and V rotated by a 128-point Hadamard, 4-bit codes in groups of 32 with an fp16 scale.
 ```
 
 - [`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) at
@@ -280,6 +267,19 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 ├──────────────────────────────┼────────────────┼────────────────────┼─────────────────────┤
 │ EXL3 2.55 bpw · INT8 on      │       10.6 GiB │              ~2.0M │      1, plus ~0.95M │
 └──────────────────────────────┴────────────────┴────────────────────┴─────────────────────┘
+```
+
+```
+┌───────────────────────────────────────┬───────────┬────────────────────────┬─────────────┐
+│ KV cache (8 full layers)              │   a token │          pool · a node │   KL vs fp8 │
+├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
+│ kv_dtype "fp8" (vLLM's FP8 E4M3)      │     9 KiB │                  ~1.2M │        base │
+│ kv_dtype "int4" (default, Hadamard)   │   5.5 KiB │                  ~2.0M │      0.018¹ │
+└───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
+  a token: on each node, the drafter's full layer (FP8, 1 KiB) included · pool: at memory_free_gib 6
+  ¹ mean KL of the final logits, INT4 KV against FP8 KV, the same model, on the reference forward (2026-12-04; three
+    prompts: 0.0041 · 0.0254 · 0.0168, top-1 0.96 · 0.96 · 0.92); greedy tokens identical. Hadamard INT4: each KV
+    head's K and V rotated by a 128-point Hadamard, 4-bit codes in groups of 32 with an fp16 scale.
 ```
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
