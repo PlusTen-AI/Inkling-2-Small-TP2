@@ -17,6 +17,12 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   next free number of their range (formats 1000s, blocks 2000s, drafters 3000s, model-only 4000s) — never a retired one.
 - `models/<folder>/CLAUDE.md` from `ENGINE-TEMPLATE.md`: date and name fields now; the model fields after step 1.
 - `tools/export.sh <folder> <out>` (the plus tree's) writes the model's repo: the common layer + the model folder.
+- Common is a library: every engine uses the tree's current `common/` (`plus.toml` `common = ""`; only a stopped engine
+  names a tag there). A common change keeps every engine's output at the defaults (kernels and frame bit-identical, new
+  behaviour behind a patch that is off by default — an engine switching it on is that engine's change and its gate).
+  Its check is `tools/common_check.sh` (no weights; the tests follow the changed paths), then `tools/release.sh --all`
+  bumps, pushes and pulls into ops every unpinned engine. A model folder change: that model's gate, then
+  `tools/release.sh <folder>`.
 
 ## 1. Model research (read only)
 - Checkpoint (config, model card, generation config, template / parser files, draft weights, license), the official
@@ -103,7 +109,8 @@ Follows the common rules `../CLAUDE.md` §2 (steps 0–3) and §4. This page add
   over it) and runs through `tools/agent.sh --gpu`: both builds, the same synthetic cases in each (fixed seeds) with the
   common patches at their defaults and all off, a sha256 per case — linear (bf16, MXFP8 W8A16, P013 / P098 12-bit,
   NVFP4, K splits, P114 pairs, P671 / P670 parts), the format GEMM (FP8 block, MXFP8 W8A8, e8b), idxsel, the EXL3 mul1
-  policy (K 3 / 3.5 / 4). Run it after a common kernel change, before a pinned engine moves its `common` pin; what it
+  policy (K 3 / 3.5 / 4). `tools/common_check.sh` runs it after a common kernel change (base: the newest `common-*`
+  tag, only the changed libraries); what it
   does not run (the engines' MoE / latent / mHC / delta paths, sampling, TP2 comm, the frame) it prints with the test
   that covers it, and paths new since the base as "new, no base".
 - `patch_check.py --base` keeps the `+name` entries of `XX_PATCHES` (a base with a by-design change switched on).
