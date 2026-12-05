@@ -2,6 +2,9 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.2 — 2026-12-05
+- common: the server's P230 `verify_cost` (off here, as before) picks a round's verify lengths as a stopping time — rows added while each raises the expected tokens per ms, stopping at the first that does not — instead of the best total over all lengths, which could choose a drawn draft by its own later estimates and bias sampled output (DSpark, arXiv 2607.05147, App. A). Nothing changes with the defaults: P230 is off and this engine's drafts are cut by P684's rule, already a stopping time
+
 ## 1.1.1 — 2026-12-05
 - KV: `[model] kv_dtype` default `fp8` (vLLM's FP8 E4M3, 9 KiB a token a rank with the drafter's layer: a pool of ~1.2M tokens, ~109 GiB free needed on each node); `int4` stays a setting
 ## 1.1.0 — 2026-12-04
