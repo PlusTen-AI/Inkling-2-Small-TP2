@@ -9,9 +9,10 @@ The served checkpoint is Mia's AI Lab's EXL3 quantization of Inkling-2-Small
 every other tensor the original's bytes. The engine runs the experts as stored. **One step below the checkpoint is
 this engine's own:** on every step the attention projections and the unembed read an INT8 group-32 copy of their
 bf16 weights, made at load (no bf16 copy is kept). It is a setting (`[model] int8`, on by default; `false` = bf16 everywhere), not a
-patch; the bf16 implementation always stays. **The KV cache is the second:** by default (`[model] kv_dtype = "int4"`)
-the 8 full layers' cached K and V are Hadamard-rotated INT4 (below), the 40 local layers' rings FP8 E4M3 with unit
-scale (vLLM's option for this model); `kv_dtype = "fp8"` is FP8 everywhere, `"bf16"` bf16 everywhere (the official
+patch; the bf16 implementation always stays. **The KV cache is FP8 by default** (`[model] kv_dtype = "fp8"`:
+FP8 E4M3 with unit scale everywhere, vLLM's option for this model); `kv_dtype = "int4"` (a second step below the
+checkpoint) makes the 8 full layers' cached K and V Hadamard-rotated INT4 (below) and keeps the 40 local layers' rings
+FP8, `"bf16"` is bf16 everywhere (the official
 default).
 
 | tensors | stored | how they run |

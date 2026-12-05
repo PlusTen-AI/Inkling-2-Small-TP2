@@ -110,7 +110,7 @@ One line per item, ending in `[check] ready to start`. What a red line means:
 | `ssh` | key login or Python ≥ 3.11 on the worker: report to the person |
 | `link` (or a `[link]` error) | the worker address, the subnet, or the MTU ping on a rail failed: recheck step 2 |
 | `docker <node>` | Docker for this user or the NVIDIA Container Toolkit missing on that machine: report |
-| `GPU <node>` | another GPU process, or under ~106 GiB available: report what holds it; ask before anything is stopped |
+| `GPU <node>` | another GPU process, or under ~109 GiB available: report what holds it; ask before anything is stopped |
 | `ports <node>` | 8888 or the cluster ports are taken: set `[server] port` (or `[cluster] nccl_port` / `link_port`) in `serve.local.toml` |
 | `weights` | missing, or not the same files on both machines (with `weights_on`: the weight files on that one, the small files on the other): `./start.sh download` copies the head's to the worker |
 | `server` / `idle CPU` | the server is already running (a note); an idle server above 3% CPU: report it |
@@ -164,8 +164,9 @@ Tell the person:
   at that start; the old tag stays until the person removes it (`docker image ls ink2-plus` on both machines).
 - **Precision:** `[model] int8 = false` in `serve.local.toml`, then `./start.sh restart`: the attention projections
   and the unembed in bf16 on every step (the checkpoint's precision; a decode step reads more bytes).
-  `[model] kv_dtype = "fp8"` (vLLM's FP8 K/V: 9 KiB a token against the default INT4's 5.5, a pool of ~1.2M tokens
-  instead of ~2.0M) or `"bf16"` (1M tokens then do not fit). Change these only when the person asks.
+  `[model] kv_dtype = "int4"` (Hadamard-rotated INT4 K/V, below vLLM's formats: 5.5 KiB a token against the
+  default FP8's 9, a pool of ~2.0M tokens instead of ~1.2M) or `"bf16"` (1M tokens then do not fit). Change these
+  only when the person asks.
 - **Remove:** `./stop.sh`, then on both machines `docker rmi` the `ink2-plus` tags and delete the repo folder (its
   `.work/` holds the build and logs). Ask before deleting the checkpoint.
 - **Changing the engine itself** is a different job: read [docs/design.md](docs/design.md),
