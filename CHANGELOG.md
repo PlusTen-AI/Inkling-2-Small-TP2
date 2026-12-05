@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.3 — 2026-12-06
+- common: the latest common layer — engines are no longer pinned to a common version; outputs at the defaults unchanged
+- image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.2 — 2026-12-05
 - common: the server's P230 `verify_cost` (off here, as before) picks a round's verify lengths as a stopping time — rows added while each raises the expected tokens per ms, stopping at the first that does not — instead of the best total over all lengths, which could choose a drawn draft by its own later estimates and bias sampled output (DSpark, arXiv 2607.05147, App. A). Nothing changes with the defaults: P230 is off and this engine's drafts are cut by P684's rule, already a stopping time
 
