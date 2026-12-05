@@ -33,7 +33,7 @@ weights = "/home/user/models/Inkling-2-Small-EXL3-2.55bpw"
 # [model]
 # int8 = true                       # attention projections and unembed through an INT8 group-32 copy on every step
 #                                   # (below the checkpoint's bf16); false = bf16 everywhere
-# kv_dtype = "int4"                # K/V cache: int4 (full layers Hadamard INT4, local rings FP8), fp8, or bf16
+# kv_dtype = "fp8"                 # K/V cache: fp8, int4 (full layers Hadamard INT4, local rings FP8), or bf16
 #                                   # (bf16: 1M tokens do not fit)
 
 # [decode]

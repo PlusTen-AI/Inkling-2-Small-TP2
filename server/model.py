@@ -79,7 +79,7 @@ def init_extra(S):
         import settings  # (server/settings.py, stdlib only)
         S = settings.load()
     md = S.get("model", {})
-    kd = str(md.get("kv_dtype", "int4"))
+    kd = str(md.get("kv_dtype", "fp8"))
     if kd not in ("int4", "fp8", "bf16"):
         raise ValueError(f"model.kv_dtype {kd!r}: int4, fp8 or bf16")
     return {"int8": int(bool(md.get("int8", True))), "kv_dtype": kd}
@@ -102,9 +102,10 @@ ENGINE_GIB = 97.3
 VISION_GIB = 0.72
 CHUNK_GIB = 1.5     # + this much per 4096 chunk rows above 4096: activations 0.93 (the attn_res stack 0.32, the drafter's
 #                    7 taps 0.25, the rest 0.36), MoE scratch 0.38 (P2720: bf16 slot outputs at prefill), RDMA staging 0.14
-# a token on one rank at the default kv_dtype int4: 8 full layers × 4 KV heads × (K + V) × 72 B (64 B of INT4 codes + 4
-# fp16 scales a head vector) = 4.5 KiB + the drafter's full layer FP8 (1 KiB). (kv_dtype fp8: 8 KiB + 1; bf16: 16 + 2)
-TOKEN_BYTES = 8 * 4 * 2 * 72 + 1024
+# a token on one rank at the default kv_dtype fp8: 8 full layers × 4 KV heads × (K + V) × 128 B = 8 KiB + the drafter's
+# full layer FP8 (1 KiB). (kv_dtype int4: 72 B a head vector — 64 B of INT4 codes + 4 fp16 scales —, 4.5 KiB + 1;
+# bf16: 16 + 2)
+TOKEN_BYTES = 8 * 4 * 2 * 128 + 1024
 # a slot's fixed state on one rank (114.75 MiB): local K/V rings (FP8 at int4 / fp8) 40 layers × 1088 rows × 1 KiB + sconv rings 48 × 68 rows
 # × (K‖V 2 KiB + attention out 9 KiB + MoE out 9 KiB) + the drafter's 4 local rings × 1088 × 2 KiB
 SLOT_BYTES = 40 * 1088 * 1024 + 48 * 68 * (2048 + 2 * 9216) + 4 * 1088 * 2048
@@ -124,7 +125,7 @@ SHARED = {}
 # the rank's engine at the default 8192-row chunk (engine_gib 103.2) + 4 slots' state 0.45 + one 1M-token request's
 # caches 10.0 ≈ 114 (server.memory_free_gib comes on top: main.py)
 # 12-03 after the INT8-only attention: engine ~98.8 at chunk 8192 + the vision tower + slots 0.45 + one 1M request
-# (TOKEN_BYTES: 5.5 GiB at the default INT4 KV + FP8 drafter KV)
+# (TOKEN_BYTES: 9.0 GiB at the default FP8 KV + FP8 drafter KV)
 NEED_MEM_GIB = int(-(-(98.8 + VISION_GIB + 0.45 + 1048576 * TOKEN_BYTES / 2**30) // 1))
 # MODEL: the checkpoint's weight files, shell globs in its folder (./start.sh: the checkpoint's fingerprint — a shard in
 # a subfolder adds its glob, e.g. "tensors/*.safetensors").

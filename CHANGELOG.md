@@ -2,6 +2,8 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.1 — 2026-12-05
+- KV: `[model] kv_dtype` default `fp8` (vLLM's FP8 E4M3, 9 KiB a token a rank with the drafter's layer: a pool of ~1.2M tokens, ~109 GiB free needed on each node); `int4` stays a setting
 ## 1.1.0 — 2026-12-04
 - KV: `[model] kv_dtype` (`int4` default, `fp8`, `bf16`; replaces `kv_fp8`) — the 8 full layers' K/V Hadamard-rotated (128-point, per KV head) INT4 in groups of 32 with fp16 scales, 72 B a head vector: 4.5 KiB a token a rank (FP8 8 KiB); queries rotated before Q·K, the output rotated back; the reference forward mirrors it (`--kv-int4`): gate greedy 16 / 16, KL vs FP8 ~0.018; verify @128K c=4 166.0 → 160.2 ms
 - drafting: the DSpark drafter's full-layer KV in FP8 E4M3 (bf16 with `kv_dtype` bf16): 1 KiB a token a rank (was 2); acceptance unchanged within noise
