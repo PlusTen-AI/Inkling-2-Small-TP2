@@ -1,0 +1,224 @@
+// Test binding for the EXL3 dense linear library (kernels/exl3/exl3_dense.h; kernels: tests/bind/exl3d_k.cu), for
+// engine/tests/test_exl3d.py and lib_check.py (family exl3d): the calls by kind and output mode, the pair / epilogue
+// entries, W' and xh, the switches, and the call into an allocated-before workspace (graph capture for timing). HY4's
+// kernels (test_exl3d.py --prep stages them; their TU defines exl3d_hy4::*) are reached through weak symbols: absent
+// in builds without that TU (hy4_has() false).
+#include <c10/cuda/CUDAStream.h>
+#include <torch/extension.h>
+
+#include <vector>
+
+#include "kernels/exl3/exl3_dense.h"
+
+namespace PLUS_NS {
+void exl3d_set_model(const Exl3Model& m);
+}
+namespace exl3d_hy4 {  // the staged HY4 TU (tests/test_exl3d.py): mode 0 fp32 · 1 bf16 · 2 acc; dec = exl3_dec_step
+void init() __attribute__((weak));
+size_t ws_bytes(int in, int out, int K, int M) __attribute__((weak));
+void linear(const uint16_t* tr, const half* suh, const half* svh, int in, int out, int K, const void* x, bool xf32, int M,
+            int ldx, int mode, void* y, bool dec, void* ws, cudaStream_t s) __attribute__((weak));
+// op 0 linear2 (ya, yb bf16) · 1 linear2_silu (ya) · 2 linear_round (ya fp32) · 3 linear_acc_bf16 (ya fp32 +=, yb)
+bool pair(int op, const uint16_t* const* tr, const half* const* suh, const half* const* svh, const int* in,
+          const int* out, int K, const void* x, int M, int ldx, void* ya, void* yb, bool dec, void* ws,
+          cudaStream_t s) __attribute__((weak));
+}  // namespace exl3d_hy4
+
+namespace {
+namespace P = PLUS_NS;
+using P::bf16;
+
+cudaStream_t cur() { return c10::cuda::getCurrentCUDAStream().stream(); }
+P::Exl3Lin lin(const torch::Tensor& tr, const torch::Tensor& suh, const torch::Tensor& svh) {
+  TORCH_CHECK(tr.is_cuda() && tr.is_contiguous() && tr.scalar_type() == torch::kInt16 && tr.dim() == 3, "trellis");
+  TORCH_CHECK(suh.scalar_type() == torch::kHalf && svh.scalar_type() == torch::kHalf, "suh / svh fp16");
+  P::Exl3Lin w;
+  w.in = int(tr.size(0)) * 16, w.out = int(tr.size(1)) * 16, w.bits = int(tr.size(2)) / 16;
+  TORCH_CHECK(suh.numel() == w.in && svh.numel() == w.out, "suh / svh sizes");
+  w.trellis = reinterpret_cast<const uint16_t*>(tr.data_ptr());
+  w.suh = reinterpret_cast<const half*>(suh.data_ptr());
+  w.svh = reinterpret_cast<const half*>(svh.data_ptr());
+  return w;
+}
+torch::Tensor ws_for(size_t bytes, const torch::Tensor& like) {
+  return torch::empty({int64_t(bytes) + 256}, like.options().dtype(torch::kUInt8));
+}
+// an output [M, ld] (ld 0: [M, out]) filled with the -1e30 sentinel, the call's window at columns [off, off + out)
+// (y0: its initial values, acc modes); returns the tensor and the window's first element
+std::pair<torch::Tensor, void*> out_buf(int M, int out, int ld, int off, at::TensorOptions o,
+                                        const c10::optional<torch::Tensor>& y0) {
+  const int L = ld ? ld : out;
+  TORCH_CHECK(off >= 0 && off + out <= L, "window [off, off + out) inside ld");
+  auto t = torch::full({M, L}, -1e30, o);
+  if (y0) t.narrow(1, off, out).copy_(y0.value());
+  return {t, static_cast<char*>(t.data_ptr()) + size_t(off) * t.element_size()};
+}
+
+// switches in exl3_dense.h's order (pdl nocl deep fin pf pair epi w2 pf2 mid mid_fr mid_pair mid_tk | dk pf3):
+// 13 (P1300–P1312; P1313 / P1314 keep the library's defaults, off) or 15
+void set_model(std::vector<bool> s) {
+  TORCH_CHECK(s.size() == 13 || s.size() == 15, "13 or 15 switches");
+  P::Exl3Model m;
+  bool* f[15] = {&m.pdl, &m.nocl, &m.deep, &m.fin, &m.pf, &m.pair, &m.epi, &m.w2, &m.pf2, &m.mid, &m.mid_fr, &m.mid_pair,
+                 &m.mid_tk, &m.dk, &m.pf3};
+  for (size_t i = 0; i < s.size(); ++i) *f[i] = s[i];
+  P::exl3d_set_model(m);
+}
+int64_t ws_bytes(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, int M) {
+  return int64_t(P::exl3_ws_bytes(lin(tr, suh, svh), M));
+}
+
+// mode 0: fp32 out · 1: bf16 out · 2: y += (y given, fp32) — at yp with row stride ldy (0: out). ws empty → nullptr
+// (the cluster path). No allocation here (graph capture).
+void call(const P::Exl3Lin& w, const torch::Tensor& x, int kind, int mode, void* yp, int ldy, void* wp) {
+  const int M = int(x.size(0)), ld = int(x.stride(0));
+  TORCH_CHECK(x.stride(1) == 1 && x.size(1) == w.in, "x [M, in]");
+  const bool f = x.scalar_type() == torch::kFloat32;
+  const auto* xb = reinterpret_cast<const bf16*>(x.data_ptr());
+  const float* xf = f ? x.data_ptr<float>() : nullptr;
+  auto* y32 = static_cast<float*>(yp);
+  auto* y16 = static_cast<bf16*>(yp);
+  if (mode == 0) {
+    if (f) P::exl3_linear(w, kind, xf, M, ld, y32, cur(), wp, ldy);
+    else P::exl3_linear(w, kind, xb, M, ld, y32, cur(), wp, ldy);
+  } else if (mode == 1) {
+    if (f) P::exl3_linear(w, kind, xf, M, ld, y16, cur(), wp, ldy);
+    else P::exl3_linear(w, kind, xb, M, ld, y16, cur(), wp, ldy);
+  } else {
+    if (f) P::exl3_linear_acc(w, kind, xf, M, ld, y32, cur(), wp, ldy);
+    else P::exl3_linear_acc(w, kind, xb, M, ld, y32, cur(), wp, ldy);
+  }
+}
+// y [M, out] contiguous and ws allocated by the caller
+void into(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, int kind, int mode, torch::Tensor y,
+          torch::Tensor ws) {
+  const auto w = lin(tr, suh, svh);
+  TORCH_CHECK(y.is_contiguous() && y.size(0) == x.size(0) && y.size(1) == w.out, "y [M, out]");
+  call(w, x, kind, mode, y.data_ptr(), 0, ws.numel() ? ws.data_ptr() : nullptr);
+}
+// ldy 0: y [M, out]; else y [M, ldy] (sentinel outside the window [off, off + out)) — returned whole
+torch::Tensor linear(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, int kind, int mode,
+                     bool use_ws, c10::optional<torch::Tensor> y0, int ldy, int off) {
+  const auto w = lin(tr, suh, svh);
+  const int M = int(x.size(0));
+  auto [y, yp] = out_buf(M, w.out, ldy, off, x.options().dtype(mode == 1 ? torch::kBFloat16 : torch::kFloat32),
+                         mode == 2 ? y0 : c10::nullopt);
+  torch::Tensor ws = use_ws ? ws_for(P::exl3_ws_bytes(w, M), x) : torch::empty({0}, x.options().dtype(torch::kUInt8));
+  if (use_ws) ws.fill_(0xFF);  // poisoned scratch
+  call(w, x, kind, mode, yp, ldy, use_ws ? ws.data_ptr() : nullptr);
+  return y;
+}
+
+// op 0 exl3_linear2 → [ya, yb] bf16 · 1 _silu → [act] · 2 _round → [y fp32] · 3 _acc_bf16 (y0 given) → [y, yb];
+// [] when not taken. ts: [tr, suh, svh] of a (and b for ops 0 / 1)
+// ldy / off: every output [M, ldy] with the call's window at [off, off + out) (ldy 0: [M, out])
+std::vector<torch::Tensor> pair(int op, std::vector<torch::Tensor> ta, std::vector<torch::Tensor> tb, torch::Tensor x,
+                                int kind, c10::optional<torch::Tensor> y0, int ldy, int off) {
+  const auto a = lin(ta[0], ta[1], ta[2]);
+  const int M = int(x.size(0)), ld = int(x.stride(0));
+  const auto* xb = reinterpret_cast<const bf16*>(x.data_ptr());
+  auto bo = x.options().dtype(torch::kBFloat16), fo = x.options().dtype(torch::kFloat32);
+  if (op <= 1) {
+    const auto b = lin(tb[0], tb[1], tb[2]);
+    auto ws = ws_for(P::exl3_ws_bytes2(a, b, M), x).fill_(0xFF);
+    auto [ya, pa] = out_buf(M, a.out, ldy, off, bo, c10::nullopt);
+    auto [yb, pb] = out_buf(M, b.out, ldy, off, bo, c10::nullopt);
+    const bool t = op == 0 ? P::exl3_linear2(a, b, kind, xb, M, ld, static_cast<bf16*>(pa), static_cast<bf16*>(pb), cur(),
+                                             ws.data_ptr(), ldy, ldy)
+                           : P::exl3_linear2_silu(a, b, kind, xb, M, ld, static_cast<bf16*>(pa), cur(), ws.data_ptr(),
+                                                  ldy);
+    if (!t) return {};
+    return op == 0 ? std::vector<torch::Tensor>{ya, yb} : std::vector<torch::Tensor>{ya};
+  }
+  auto ws = ws_for(P::exl3_ws_bytes(a, M), x).fill_(0xFF);
+  if (op == 2) {
+    auto [y, p] = out_buf(M, a.out, ldy, off, fo, c10::nullopt);
+    if (!P::exl3_linear_round(a, kind, xb, M, ld, static_cast<float*>(p), cur(), ws.data_ptr(), ldy)) return {};
+    return {y};
+  }
+  auto [y, p] = out_buf(M, a.out, ldy, off, fo, y0);
+  auto [yb, pb] = out_buf(M, a.out, ldy, off, bo, c10::nullopt);
+  if (!P::exl3_linear_acc_bf16(a, kind, xb, M, ld, static_cast<float*>(p), static_cast<bf16*>(pb), cur(), ws.data_ptr(),
+                               ldy))
+    return {};
+  return {y, yb};
+}
+
+torch::Tensor rotate(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x) {
+  const auto w = lin(tr, suh, svh);
+  const int M = int(x.size(0));
+  auto xh = torch::empty({M, w.in}, x.options().dtype(torch::kHalf));
+  auto* o = reinterpret_cast<half*>(xh.data_ptr());
+  if (x.scalar_type() == torch::kFloat32) P::exl3_rotate(w, x.data_ptr<float>(), M, int(x.stride(0)), o, cur());
+  else P::exl3_rotate(w, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)), o, cur());
+  return xh;
+}
+torch::Tensor reconstruct(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, int how) {
+  const auto w = lin(tr, suh, svh);
+  auto wp = torch::empty({w.in, w.out}, tr.options().dtype(torch::kHalf));
+  P::exl3_reconstruct(w, reinterpret_cast<half*>(wp.data_ptr()), cur(), how);
+  return wp;
+}
+
+// ---- HY4 (weak) ----
+bool hy4_has() { return &exl3d_hy4::linear != nullptr && &exl3d_hy4::pair != nullptr; }
+torch::Tensor hy4_linear(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, bool dec, int mode,
+                         c10::optional<torch::Tensor> y0) {
+  TORCH_CHECK(hy4_has(), "built without HY4's TU (test_exl3d.py --prep)");
+  const auto w = lin(tr, suh, svh);
+  const int M = int(x.size(0));
+  exl3d_hy4::init();
+  torch::Tensor y = mode == 2 ? y0.value().clone()
+                              : torch::full({M, w.out}, -1e30, x.options().dtype(mode == 1 ? torch::kBFloat16 : torch::kFloat32));
+  auto ws = ws_for(exl3d_hy4::ws_bytes(w.in, w.out, w.bits, M), x).fill_(0xFF);
+  exl3d_hy4::linear(w.trellis, w.suh, w.svh, w.in, w.out, w.bits, x.data_ptr(), x.scalar_type() == torch::kFloat32, M,
+                    int(x.stride(0)), mode, y.data_ptr(), dec, ws.data_ptr(), cur());
+  return y;
+}
+std::vector<torch::Tensor> hy4_pair(int op, std::vector<torch::Tensor> ta, std::vector<torch::Tensor> tb,
+                                    torch::Tensor x, bool dec, c10::optional<torch::Tensor> y0) {
+  TORCH_CHECK(hy4_has(), "built without HY4's TU");
+  const auto a = lin(ta[0], ta[1], ta[2]);
+  const auto b = op <= 1 ? lin(tb[0], tb[1], tb[2]) : a;
+  const int M = int(x.size(0));
+  exl3d_hy4::init();
+  const uint16_t* tr[2] = {a.trellis, b.trellis};
+  const half* su[2] = {a.suh, b.suh};
+  const half* sv[2] = {a.svh, b.svh};
+  const int in[2] = {a.in, b.in}, out[2] = {a.out, b.out};
+  auto bo = x.options().dtype(torch::kBFloat16), fo = x.options().dtype(torch::kFloat32);
+  const size_t wsb = op <= 1 ? P::exl3_ws_bytes2(a, b, M) : P::exl3_ws_bytes(a, M);  // ≥ HY4's (same rules, + xh)
+  auto ws = ws_for(wsb, x).fill_(0xFF);
+  torch::Tensor ya, yb;
+  if (op == 0) ya = torch::full({M, a.out}, -1e30, bo), yb = torch::full({M, b.out}, -1e30, bo);
+  else if (op == 1) ya = torch::full({M, a.out}, -1e30, bo);
+  else if (op == 2) ya = torch::full({M, a.out}, -1e30, fo);
+  else ya = y0.value().clone(), yb = torch::full({M, a.out}, -1e30, bo);
+  if (!exl3d_hy4::pair(op, tr, su, sv, in, out, a.bits, x.data_ptr(), M, int(x.stride(0)), ya.data_ptr(),
+                       yb.defined() ? yb.data_ptr() : nullptr, dec, ws.data_ptr(), cur()))
+    return {};
+  if (op == 1 || op == 2) return {ya};
+  return {ya, yb};
+}
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("split", &P::exl3_split);
+  m.def("init", &P::exl3_init);
+  m.def("set_model", &set_model);
+  m.def("force", &P::exl3_test_force);
+  m.def("dk", &P::exl3_test_dk);
+  m.def("ws_bytes", &ws_bytes);
+  m.def("into", &into);
+  m.def("linear", &linear, py::arg("tr"), py::arg("suh"), py::arg("svh"), py::arg("x"), py::arg("kind"), py::arg("mode"),
+        py::arg("use_ws") = true, py::arg("y0") = py::none(), py::arg("ldy") = 0, py::arg("off") = 0);
+  m.def("pair", &pair, py::arg("op"), py::arg("ta"), py::arg("tb"), py::arg("x"), py::arg("kind"),
+        py::arg("y0") = py::none(), py::arg("ldy") = 0, py::arg("off") = 0);
+  m.def("rotate", &rotate);
+  m.def("reconstruct", &reconstruct);
+  m.def("hy4_has", &hy4_has);
+  m.def("hy4_linear", &hy4_linear, py::arg("tr"), py::arg("suh"), py::arg("svh"), py::arg("x"), py::arg("dec"),
+        py::arg("mode"), py::arg("y0") = py::none());
+  m.def("hy4_pair", &hy4_pair, py::arg("op"), py::arg("ta"), py::arg("tb"), py::arg("x"), py::arg("dec"),
+        py::arg("y0") = py::none());
+}
