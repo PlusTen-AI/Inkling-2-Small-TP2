@@ -1,0 +1,155 @@
+// exl3_dense.h — the EXL3 dense linear library: y = x · W for one rank's slice of a linear stored the exllamav3 way
+// (trellis, suh, svh; mul1 codebook; integer K 4 … 8 bits a weight; activations bf16 / fp32: A16). Taken from HY4's
+// kernels/exl3 (models/hy4-flash, frozen on common-1.5.1 with its own copy) with HY4's defaults as the library's
+// defaults: every switch below on (HY4 patches P1300–P1312, numbers kept; docs/patches.tsv). Bits: equal to HY4's
+// kernels at its defaults on the same inputs (tests/test_exl3d.py).
+// Header + impl: the model's kernels/exl3/exl3.cu includes "kernels/exl3/exl3_impl.cuh" once and defines exl3_model()
+// (its switches, from its patches). The format's decode, MMA and rotations are kernels/expert/fmt_exl3.cuh (shared
+// with the expert library: lane_frag, tile_vload / tile_words, rot128, finish_store).
+//
+// Math, per 128-block of k / of n (exllamav3; HY4 tools/ref/exl3_ref.py rotate_in / wprime / linear):
+//   xh = fp16( H128(fp32(x) · fp32(suh)) · 0.088388347648 )
+//   y  = H128( xh @ W' ) · 0.088388347648 · fp32(svh)          W' fp16 [in, out] decoded from the trellis in registers
+// MMA mma.m16n8k16 f16 × f16 → f32; butterflies fp32, strides 1, 2, … 64 ascending. Output: fp32 y, bf16(y) (one
+// rounding), or y_old + y (fp32 accumulate).
+//
+// Numerics by step kind (the caller's flag — never inferred from M; M only picks a kernel inside a kind):
+//   kExl3Dec (decode ≤ 16 rows, mid 17 … 128, any M of a verify / draft step): the k tiles cut into S = exl3_split(in,
+//     out) contiguous groups (shape only), one fp32 MMA chain a group over its k16 tiles ascending from +0, the groups
+//     summed v = G0, v += G1, … in order, then the output transform. Every dec kernel (fused, partial + finish, w2,
+//     mid, mid_fr, mid_tk, P1304's tiles, tiled) runs that chain: a row's bits never depend on M, the kernel or the
+//     other rows (batch invariant).
+//   kExl3Prefill (prompt chunks): with a workspace, at any M, the prefill kernels — the wide shapes (in and out ≥ 3072,
+//     Exl3Model::pf2: HY4 P1308) under the prefill rule: per output and 64-k piece one 4-MMA chain from +0, the pieces
+//     summed in order in fp32 (deterministic, any chunk / row order gives the same row; not the dec bits); the other
+//     shapes P1304's 64-row tiles (the dec chain, the dec bits). Without a workspace a call runs the dec chain.
+//
+// Kernel ladder (docs/ladder.md) — Family: format linear  Format: EXL3 mul1, K 4–8, A16  Regimes: decode ≤16 | mid
+// 17–128 | prefill >128 (long ctx: n/a)
+//   - one entry per call kind (kind flag); decode: fused CTA = column block × k group × 16-row tile, rotation in the
+//     prologue, weights streamed tile by tile (one vector load a tile, 8–24 tiles ahead), groups as fp32 partials in
+//     the workspace + a PDL finish kernel (P1301 / P1303; no workspace: a thread-block cluster sums them on chip),
+//     M ≤ 8 half the A fragments (H8), K 5 / 7 / 8 two tiles a warp load (P1307), K 7 / 8 small grids a whole group
+//     in registers (P1302);
+//   - mid (17 … 128): weights read from DRAM once across row tiles (P1309: K-split row-block kernel, P1304's 64-row
+//     tiles, or the tiled 128-row kernel by shape and M; P1310 rotation in the prologue ≤ 32 rows; P1312 tiled
+//     narrow outputs split by k group);
+//   - P1313 (off by default; 1 … 64 rows of split shapes ≤ 8192 outputs, by its table): rows rotated once by a
+//     programmatic-dependent kernel, CTA = column block × group over all row tiles, the weight stream started before
+//     the wait with L2 bulk prefetches k rows ahead (DRAM never waits on registers or the rotation) (p1313_dk.cuh);
+//   - prefill: 64 × 128 / 128 × 128 tiles, 3-stage cp.async rings, rotation in row slabs under the GEMM (P1304 /
+//     P1308); P1314 (off by default) P1304's chain in 128 × 128 CTAs of 128-row warps, 4 stages, cost-chosen slabs;
+//   - PDL entry (Exl3Model::pdl: the weights requested before griddepcontrol.wait, x read / y written after it);
+//   - same-input pairs as one launch + finish epilogues (P1305 / P1306 / P1311: exl3_linear2 …);
+//   - graph-capturable: no host sync, no allocation, no global state written by a call (exl3_init() once before any
+//     capture); side-stream safe: all scratch in the caller's ws (one per concurrent stream).
+//
+// TP slices: an input split (trellis rows, suh) is a pointer offset into the stored tensors (the in/16 tile rows of a
+// k block are contiguous); an output split (trellis dim 1, svh) is not contiguous: copy it at load into its own
+// [in/16, out_rank/16, 16·bits] buffer (several column ranges — e.g. q | k | v of a fused wqkv — gathered into one).
+// Cuts at multiples of 128 (the Hadamard blocks).
+// Requirements: in, out multiples of 128; bits 4 … 8; x 16-byte aligned, ldx % 4 == 0; y [M, ldy] (ldy 0 = out); trellis
+// 16-byte aligned; M ≤ 65535 · 16; y (and the row stride ldy) 16-byte aligned for fp32, 8-byte for bf16.
+#pragma once
+#include <cuda_fp16.h>
+#include <cstddef>
+#include <cstdint>
+
+#include "core/common.h"
+
+namespace PLUS_NS {
+
+enum Exl3Kind : int { kExl3Dec = 0, kExl3Prefill = 1 };  // the step's kind: verify / draft / decode vs prompt chunk
+enum Exl3Cb : int { kExl3Mul1 = 2 };                     // exllamav3's codebook number (fmt_exl3.cuh exl3::kMul1)
+
+// One rank's slice of an EXL3 linear (K = in, N = out in the usual GEMM names; bits = the trellis' K).
+struct Exl3Lin {
+  int in = 0, out = 0;                 // input / output width on this rank (multiples of 128)
+  int bits = 0;                        // bits a weight: trellis [in/16, out/16, 16·bits] int16
+  int cb = kExl3Mul1;                  // codebook (the checkpoint's `mul1` scalar present → mul1; the only one built)
+  const uint16_t* trellis = nullptr;   // [in/16, out/16, 16·bits] as stored (an output slice copied, see above)
+  const half* suh = nullptr;           // [in]  input signs
+  const half* svh = nullptr;           // [out] output signs
+};
+
+// The model's switches (its patches; HY4's numbers and defaults). Every one keeps the bits but pf2 (prefill rule).
+struct Exl3Model {
+  bool pdl = true;       // P1300 exl3_pdl: fused / mid / finish launches as programmatic dependents
+  bool nocl = true;      // P1301 exl3_nocl: M ≤ 16, S > 1, ws: group partials in ws + finish kernel (no cluster)
+  bool deep = true;      // P1302 exl3_deep: K 7 / 8, M ≤ 8, ≤ 48 CTAs: a whole group in registers before the wait
+  bool fin = true;       // P1303 exl3_fin: finish loads unrolled, dependents launched at once
+  bool pf = true;        // P1304 exl3_pf: 64-row prefill / mid tiles, rotation slabs under the GEMM
+  bool pair = true;      // P1305 exl3_pair: K 8, M ≤ 16: two matrices of one x as one launch (exl3_linear2)
+  bool epi = true;       // P1306 exl3_epi: the next elementwise op in the finish (_silu / _round / _acc_bf16)
+  bool w2 = true;        // P1307 exl3_w2: M ≤ 8, K 5 / 7 / 8: two tiles a warp load
+  bool pf2 = true;       // P1308 exl3_pf2: prefill kind, in and out ≥ 3072: 64-k chains summed in fp32 (prefill rule)
+  bool mid = true;       // P1309 exl3_mid: dec kind 17 … 128 rows: the mid kernels (weights once across row tiles)
+  bool mid_fr = true;    // P1310 exl3_mid_fr: mid ≤ 32 rows, narrow outputs: rotation in the CTA prologue
+  bool mid_pair = true;  // P1311 exl3_mid_pair: the pair / epilogue entries at 17 … 128 rows (one grid)
+  bool mid_tk = true;    // P1312 exl3_mid_tk: narrow outputs (≤ 1536) at 33 … 128 rows: tiled kernel split by group
+  // off by default (no engine but the one that turns them on takes them; the bits stay the dec chain's / P1304's)
+  bool dk = false;       // P1313 exl3_dk: dec kind 1 … 64 rows, split shapes ≤ 8192 outputs (its table): p1313_dk.cuh
+  bool pf3 = false;      // P1314 exl3_pf3: prefill kind ≥ 128 rows, P1304's shapes: 128 × 128 CTAs of 128-row warps
+};
+Exl3Model exl3_model();  // MODEL: kernels/exl3/exl3.cu (read at every launch: patch switches apply at once)
+
+constexpr int kExl3Fused = 16;   // rows of one fused-kernel CTA
+constexpr int kExl3MidRows = 128;  // dec kind: the mid kernels up to this M (above: 16-row fused CTAs, same bits)
+
+// Groups S of a shape (1, 2, 3, 4, 6 or 8): the K split of the dec chain — part of the numerics, shape only
+int exl3_split(int in, int out);
+// Workspace bytes for any call of up to M rows on w, either kind (reserve per stream at load: the max over the stream's
+// matrices at its largest M, whatever the switches; a call never allocates). nullptr ws: the cluster kernel, dec bits.
+size_t exl3_ws_bytes(const Exl3Lin& w, int M);
+size_t exl3_ws_bytes2(const Exl3Lin& a, const Exl3Lin& b, int M);  // a pair call (exl3_linear2 …)
+
+// ldy: y's row stride in elements — 0 = out (y contiguous [M, out]); else ≥ out, a multiple of 4: rows land at y + r·ldy,
+// columns [out, ldy) of a row are not touched (e.g. a partial written into one half of [rows, 2 × 8192] all-reduce rows)
+// y [M, out] fp32 = …
+void exl3_linear(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws,
+                 int ldy = 0);
+void exl3_linear(const Exl3Lin& w, int kind, const float* x, int M, int ldx, float* y, cudaStream_t s, void* ws,
+                 int ldy = 0);
+// y [M, out] bf16 = bf16(…)  (one rounding of the fp32 result)
+void exl3_linear(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, bf16* y, cudaStream_t s, void* ws,
+                 int ldy = 0);
+void exl3_linear(const Exl3Lin& w, int kind, const float* x, int M, int ldx, bf16* y, cudaStream_t s, void* ws,
+                 int ldy = 0);
+// y [M, out] fp32 += …  (y_new = y_old + v, one fp32 add: partial sums)
+void exl3_linear_acc(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws,
+                     int ldy = 0);
+void exl3_linear_acc(const Exl3Lin& w, int kind, const float* x, int M, int ldx, float* y, cudaStream_t s, void* ws,
+                     int ldy = 0);
+
+// Dec kind only (prefill kind: false). Same bits as the base calls named; false = not taken (switch off or shape
+// outside), nothing launched — the caller runs the base calls. ws: exl3_ws_bytes2 (pairs) / exl3_ws_bytes.
+//   exl3_linear2: ya = bf16(x @ a), yb = bf16(x @ b) — a and b on the same x, same in / bits / S (P1305 K 8 M ≤ 16;
+//     P1311 any bits 17 … 128 rows of the mid shapes)
+//   exl3_linear2_silu: act = bf16(silu(bf16(x @ gate)) · bf16(x @ up)) (gate.out == up.out; HY4's SwiGLU, no clamp)
+//   exl3_linear_round: y = fp32(bf16(x @ w))
+//   exl3_linear_acc_bf16: y += x @ w (fp32, stored), yb = bf16(y)
+//   (ldy / ldya / ldyb: the outputs' row strides as exl3_linear's ldy; _acc_bf16: one stride for y and yb)
+bool exl3_linear2(const Exl3Lin& a, const Exl3Lin& b, int kind, const bf16* x, int M, int ldx, bf16* ya, bf16* yb,
+                  cudaStream_t s, void* ws, int ldya = 0, int ldyb = 0);
+bool exl3_linear2_silu(const Exl3Lin& gate, const Exl3Lin& up, int kind, const bf16* x, int M, int ldx, bf16* act,
+                       cudaStream_t s, void* ws, int ldy = 0);
+bool exl3_linear_round(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws,
+                       int ldy = 0);
+bool exl3_linear_acc_bf16(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, float* y, bf16* yb,
+                          cudaStream_t s, void* ws, int ldy = 0);
+
+// Shared-memory opt-ins of every kernel; call once before any graph capture (calls do it lazily too)
+void exl3_init();
+
+// Tests: the operand xh [M, in] fp16 as every path computes it; W' [in, out] fp16 (how: 0 lane_frag, 1 state, 2 dq4 /
+// dq2x2); the dec mid kernel forced (0 the shape / M table, 1 mid, 2 P1304's, 3 tiled, 4 P1312 — all the same bits);
+// P1308's CTA rows forced (0 the rule, 64, 128 — the same bits)
+void exl3_rotate(const Exl3Lin& w, const bf16* x, int M, int ldx, half* xh, cudaStream_t s);
+void exl3_rotate(const Exl3Lin& w, const float* x, int M, int ldx, half* xh, cudaStream_t s);
+void exl3_reconstruct(const Exl3Lin& w, half* wp, cudaStream_t s, int how = 0);
+void exl3_test_force(int mid_variant, int pf2_rows);
+// P1313's placement (tests; all the same bits): L2 prefetch k rows ahead; rot 0 its table, 1 / 2 every call of ≤ 64
+// rows of its shapes, the standard / LITE register config at one row tile
+void exl3_test_dk(int pfa, int rot);
+
+}  // namespace PLUS_NS
