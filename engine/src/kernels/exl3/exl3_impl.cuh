@@ -369,6 +369,7 @@ void rotate(const Exl3Lin& w, const XT* x, int M, int ldx, half* xh, cudaStream_
 #include "kernels/exl3/p1312_tk.cuh"  // P1312 (tk::): the tiled 128-row kernel split by k groups, partials + finish
 #include "kernels/exl3/p1313_dk.cuh"   // P1313 (dk::): dec kind ≤ 64 rows, rows rotated once, L2-prefetched stream
 #include "kernels/exl3/p1314_pf3.cuh"  // P1314 (pf3::): prefill kind, 128 × 128 CTAs of 128-row warps, same chain
+#include "kernels/exl3/q8_pf.cuh"      // kExl3Prefill8 / kExl3PrefillF8 (q8::): the 8-bit forms (fmt_exl3.cuh Q8I / Q8F)
 
 namespace PLUS_NS {
 namespace {
@@ -508,12 +509,16 @@ void run_k(const Exl3Lin& w, bool dec, const XT* x, int M, int ldx, void* y, int
   }
 }
 
+// the 8-bit prefill kinds with a workspace: q8_pf.cuh at any M (without one: as kExl3Prefill without one, the fused
+// dec chain)
 template <class XT, int OUT>
 void run(const Exl3Lin& w, int kind, const XT* x, int M, int ldx, void* y, int ldy, cudaStream_t st, void* ws) {
   check(w);
-  if (kind != kExl3Dec && kind != kExl3Prefill) qlog::fail("exl3", "step kind %d", kind);
+  if (kind < kExl3Dec || kind > kExl3PrefillF8) qlog::fail("exl3", "step kind %d", kind);
   if (M <= 0) return;
   ldy = out_ld(w, ldy);
+  if (ws && kind == kExl3Prefill8) return q8::run_bits<XT, Q8I>(w, x, M, ldx, y, ldy, OUT, st, ws);  // q8_pf.cuh
+  if (ws && kind == kExl3PrefillF8) return q8::run_bits<XT, Q8F>(w, x, M, ldx, y, ldy, OUT, st, ws);
   const bool dec = kind == kExl3Dec;
   if (w.bits == 4) run_k<4, XT, OUT>(w, dec, x, M, ldx, y, ldy, st, ws);
   else if (w.bits == 5) run_k<5, XT, OUT>(w, dec, x, M, ldx, y, ldy, st, ws);
@@ -544,6 +549,7 @@ size_t exl3_ws_bytes(const Exl3Lin& w, int M) {
 }
 
 void exl3_test_force(int mid_variant, int pf2_rows) { g_mid_force = mid_variant, g_pf2_rows = pf2_rows; }
+void exl3_test_q8(int slabs) { q8::g_slabs = slabs; }
 void exl3_test_dk(int pfa, int rot) { dk::g_pfa = pfa, dk::g_rot = rot; }
 
 void exl3_linear(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, float* y, cudaStream_t s, void* ws,
@@ -578,6 +584,22 @@ void exl3_rotate(const Exl3Lin& w, const bf16* x, int M, int ldx, half* xh, cuda
 void exl3_rotate(const Exl3Lin& w, const float* x, int M, int ldx, half* xh, cudaStream_t s) {
   check(w);
   rotate(w, x, M, ldx, xh, s);
+}
+
+template <class XT>
+void rotate8(const Exl3Lin& w, int kind, const XT* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s) {
+  check(w);
+  if (kind != kExl3Prefill8 && kind != kExl3PrefillF8) qlog::fail("exl3", "rotate8: kind %d", kind);
+  if (M <= 0) return;
+  auto* z = reinterpret_cast<float2*>(sz);
+  if (kind == kExl3Prefill8) q8::quantize<XT, Q8I>(w, x, M, ldx, xq, z, M, false, s);
+  else q8::quantize<XT, Q8F>(w, x, M, ldx, xq, z, M, false, s);
+}
+void exl3_rotate8(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s) {
+  rotate8(w, kind, x, M, ldx, xq, sz, s);
+}
+void exl3_rotate8(const Exl3Lin& w, int kind, const float* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s) {
+  rotate8(w, kind, x, M, ldx, xq, sz, s);
 }
 
 void exl3_reconstruct(const Exl3Lin& w, half* wp, cudaStream_t s, int how) {
@@ -685,6 +707,6 @@ bool exl3_linear_acc_bf16(const Exl3Lin& w, int kind, const bf16* x, int M, int 
   return true;
 }
 
-void exl3_init() { tiled::init(), pf::init(), pf2::init(), fr::init(), pf3::init(); }
+void exl3_init() { tiled::init(), pf::init(), pf2::init(), fr::init(), pf3::init(), q8::init(); }
 
 }  // namespace PLUS_NS

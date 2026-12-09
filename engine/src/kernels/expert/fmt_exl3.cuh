@@ -48,6 +48,7 @@
 // tile: same values).
 #pragma once
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 #include <cstdint>
 
 #include "core/common.h"
@@ -484,5 +485,213 @@ struct Grp {
     else TL::dec(w, lane, b0, b1);
   }
 };
+
+// ---- 8-bit forms: prompt chunks under a model's prefill_8bit setting (lossy, off unless a model turns it on) --------
+// Not bit-equal to the A16 kernels (a setting, not a patch). Two forms, the same kernels (template on the policy Q8I /
+// Q8F below — layouts, k order, fragment orders, per-block sums are shared; GB10 runs s8 and e4m3 m16n8k32 at the same
+// 206 T(OP)S, f16 / bf16 with fp32 sums at 103, measured 12-09):
+//   int8 (Q8I): weights and activations as int8, mma s8 × s8 → s32 — this section's text below;
+//   fp8  (Q8F): weights = e4m3(v) of the fp16 mul1 value (satfinite, round to nearest even), activations per row and
+//        128-block e4m3(x · 448 / amax), mma e4m3 × e4m3 → f32; per block the 4 k32 MMAs from +0 in f32, then
+//        F = fmaf(s, acc, F), s = amax / 448; y = F (no zero-point term: the operand is v itself).
+//
+// Weights. mul1's value is affine in the state's byte sum s (0 … 1020): v = fp16((1024 + s) · k_inv + k_bias). The
+// 8-bit form keeps q = ((s + 2) >> 2) − 128 (−128 … 127) and v ≈ kQ8A · q + kQ8B: kQ8A = 4 · k_inv (exact), kQ8B the
+// mean remainder over all 65,536 states (least squares gives the same to 5 digits). Error over the states: rms 0.00757
+// = 0.76 % of v's spread (FP8 e4m3 of v: 2.66 %). mcg and half-integer K: no 8-bit form (static_asserts).
+// Activations. Per row and 128-block of k (a Hadamard block): the fp32 operand x = H128(x_in · suh) · kHad (no fp16
+// step), amax = max |x| over the block, inv = 127 / amax, q = rint(x · inv) (|q| ≤ 127), s = amax / 127 (amax 0: s 0,
+// q 0) — q8_scale / q8_round. A row's Z = Σ over its blocks in order from +0 of zs = s · Σq (fp32, each one rounding).
+// Sums. Per output and 128-block: the block's 4 k32 MMAs into s32 from 0 (exact), then F = fmaf(s, float(acc), F) with
+// F from +0 over the blocks in order; the output before the output transform is y = fmaf(kQ8A, F, kQ8B · Z). A row's
+// bits depend only on the row and the shape (batch invariant, deterministic); they differ from the A16 kernels'.
+// k order inside a k16 tile (the MMA's sum does not depend on it; A and B must agree): storage position 4t + i of a
+// 16-group holds k = 2t + {0, 1, 8, 9}[i] (q8_slot) — exactly the 4 positions lane (g, t) decodes for a column, so a
+// lane's 4 bytes of a tile column are one 32-bit fragment register with no shuffles. Activations are stored in that
+// order (rows of in bytes; a k32 step = two 16-groups = 32 contiguous bytes: ldmatrix as for f16 m16n8k16).
+// Fragments of tiles T0 = k tile 2j, T1 = 2j + 1 (lane_frag8: c0 = column g of the tile, c1 = column g + 8):
+//   weights as B (k32 × n8, activations m16 × k32 as A): n8 block 0 {T0.c0, T1.c0}, n8 block 1 {T0.c1, T1.c1}
+//   weights as A (16 columns × k32, 8 activation rows as B — the swapped expert kernels): {T0.c0, T0.c1, T1.c0, T1.c1}
+constexpr float kQ8A = 0.027069091796875f;  // 4 · k_inv (fp16 0x1eee = 0.00676727294921875), exact in fp32
+constexpr float kQ8B = 0.008335472f;        // fp32 0x3c089181
+
+__host__ __device__ __forceinline__ constexpr int q8_slot(int k) {  // storage position of k (within its row)
+  return (k & ~15) | ((k & 7) >> 1) << 2 | (k & 1) | ((k & 15) >> 3) << 1;
+}
+// 4 states → their 4 q as int8 bytes 0 … 3 of one word
+__device__ __forceinline__ uint32_t mul1_q8x4(uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
+  const uint32_t a0 = __dp4a(s0 * 0x83DCD12Du, 0x01010101u, 2u), a1 = __dp4a(s1 * 0x83DCD12Du, 0x01010101u, 2u);
+  const uint32_t a2 = __dp4a(s2 * 0x83DCD12Du, 0x01010101u, 2u), a3 = __dp4a(s3 * 0x83DCD12Du, 0x01010101u, 2u);
+  // s + 2 ≤ 1022 in each 16-bit half; >> 2 and the mask keep bits 2 … 9 of each; ^ 0x80: u − 128 as a two's-complement byte
+  const uint32_t lo = (((a1 << 16) + a0) >> 2 & 0x00ff00ffu) ^ 0x00800080u;
+  const uint32_t hi = (((a3 << 16) + a2) >> 2 & 0x00ff00ffu) ^ 0x00800080u;
+  return __byte_perm(lo, hi, 0x6420);
+}
+// lane_frag's windows as int8: c0 = positions 8L … 8L + 3 (column g, k rows 2t + {0, 1, 8, 9}), c1 = 8L + 4 … (column g + 8)
+enum Q8Form : int { kQ8Int = 0, kQ8Fp8 = 1 };  // the two 8-bit forms (template argument FM below)
+
+// 4 fp16 mul1 values (positions j = 0 … 3 as two half2: {0, 1}, {2, 3}) → e4m3 bytes 0 … 3 (satfinite, nearest even)
+__device__ __forceinline__ uint32_t h4_e4m3(half2 a, half2 b) {
+  const uint32_t ua = *reinterpret_cast<const uint32_t*>(&a), ub = *reinterpret_cast<const uint32_t*>(&b);
+  __half2_raw ra, rb;
+  ra.x = (unsigned short)(ua & 0xffffu), ra.y = (unsigned short)(ua >> 16);
+  rb.x = (unsigned short)(ub & 0xffffu), rb.y = (unsigned short)(ub >> 16);
+  const uint32_t lo = __nv_cvt_halfraw2_to_fp8x2(ra, __NV_SATFINITE, __NV_E4M3);  // .x → low byte
+  const uint32_t hi = __nv_cvt_halfraw2_to_fp8x2(rb, __NV_SATFINITE, __NV_E4M3);
+  return (lo & 0xffffu) | (hi << 16);
+}
+
+// lane_frag's windows in an 8-bit form (FM): c0 = positions 8L … 8L + 3 (column g, k rows 2t + {0, 1, 8, 9}),
+// c1 = 8L + 4 … (column g + 8). kQ8Int: q bytes (mul1_q8x4); kQ8Fp8: e4m3 of the fp16 mul1 values.
+template <int K, int FM = kQ8Int>
+__device__ __forceinline__ void lane_frag8(const uint32_t (&w)[lane_words<K>()], int lane, uint32_t& c0, uint32_t& c1) {
+  constexpr int LW = lane_words<K>();
+  static_assert(LW <= 3, "integer K <= 8");
+  int word, off;
+  lane_start<K>(lane, word, off);
+  const uint32_t w2 = LW > 2 ? w[LW > 2 ? 2 : 0] : 0u;
+  const uint32_t hi = __funnelshift_l(w[1], w[0], off), mid = __funnelshift_l(w2, w[1], off), lo = w2 << off;
+  uint32_t s[8];
+#pragma unroll
+  for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, lo, j * K);
+  if constexpr (FM == kQ8Int) {
+    c0 = mul1_q8x4(s[0], s[1], s[2], s[3]);
+    c1 = mul1_q8x4(s[4], s[5], s[6], s[7]);
+  } else {
+    c0 = h4_e4m3(mul1_2(s[0], s[1]), mul1_2(s[2], s[3]));
+    c1 = h4_e4m3(mul1_2(s[4], s[5]), mul1_2(s[6], s[7]));
+  }
+}
+// Tile<K2>::dec in an 8-bit form (integer K 2 / 3 / 4, mul1)
+template <int K2, int FM = kQ8Int>
+__device__ __forceinline__ void tile_dec8(uint32_t w, int lane, uint32_t& c0, uint32_t& c1, int src0 = 0) {
+  static_assert(K2 == 4 || K2 == 6 || K2 == 8, "integer K 2 / 3 / 4");
+  if constexpr (K2 == 8) {
+    const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, (lane + 31) & 31), w};
+    lane_frag8<4, FM>(ww, lane, c0, c1);
+  } else if constexpr (K2 == 6) {
+    int wd, off;
+    lane_start<3>(lane, wd, off);
+    const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, wd), __shfl_sync(0xffffffffu, w, wd + 1 == 24 ? 0 : wd + 1)};
+    lane_frag8<3, FM>(ww, lane, c0, c1);
+  } else {
+    int wd, off;
+    lane_start<2>(lane, wd, off);
+    const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, src0 + wd),
+                            __shfl_sync(0xffffffffu, w, src0 + (wd + 1 == 16 ? 0 : wd + 1))};
+    lane_frag8<2, FM>(ww, lane, c0, c1);
+  }
+}
+// Grp<K2, kMul1>::dec in an 8-bit form: tile (kk, m) of the group whose words this lane loaded as v
+template <int K2, int FM = kQ8Int>
+__device__ __forceinline__ void grp_dec8(const uint4& v, int kk, int m, int lane, uint32_t& c0, uint32_t& c1) {
+  const int c = K2 == 4 ? kk : 2 * kk + m;
+  const uint32_t w = c == 0 ? v.x : c == 1 ? v.y : c == 2 ? v.z : v.w;
+  tile_dec8<K2, FM>(w, lane, c0, c1, K2 == 4 ? 16 * m : 0);
+}
+// d (s32) = A · B (+ d): mma.m16n8k32 s8 × s8; mma8_0: the chain's first, C = 0
+__device__ __forceinline__ void mma8(int (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ void mma8_0(int (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(0));
+}
+// a block's scale from its amax (inv for q8_round, s for the sums)
+__device__ __forceinline__ void q8_scale(float amax, float& inv, float& s) {
+  inv = amax > 0.f ? __fdiv_rn(127.f, amax) : 0.f;
+  s = __fdiv_rn(amax, 127.f);
+}
+__device__ __forceinline__ int q8_round(float x, float inv) { return __float2int_rn(__fmul_rn(x, inv)); }
+// the block's contribution F = fmaf(s, float(acc), F); the output y = fmaf(kQ8A, F, kQ8B · Z)
+__device__ __forceinline__ float q8_out(float F, float Z) { return __fmaf_rn(kQ8A, F, __fmul_rn(kQ8B, Z)); }
+
+// d (f32) = A · B (+ d): mma.m16n8k32 e4m3 × e4m3 (the same fragment layout as s8); f8_0: the chain's first, C = 0
+__device__ __forceinline__ void mma_f8(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ void mma_f8_0(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(0.f));
+}
+
+// ---- the two forms as one policy (kernels: template <class Q> … Q::mma(…); Q8I / Q8F) ------------------------------
+// Acc: the MMA's accumulator type; kZ: the zero-point term (Z, zs) is used; scale: a block's inv / s from its amax;
+// pack4: 4 fp32 operand values (already x = H128(…) · kHad, in the order of the 4 storage bytes they go to) → 4 bytes,
+// sum += Σ q (int8 only; the zs of the block = s · Σq); blk: F = fmaf(s, acc, F); out: the value before the output
+// transform.
+template <int FM>
+struct Q8;
+template <>
+struct Q8<kQ8Int> {
+  using Acc = int;
+  static constexpr int kForm = kQ8Int;
+  static constexpr bool kZ = true;
+  template <int K>
+  __device__ static __forceinline__ void frag(const uint32_t (&w)[lane_words<K>()], int lane, uint32_t& c0,
+                                              uint32_t& c1) {
+    lane_frag8<K, kQ8Int>(w, lane, c0, c1);
+  }
+  template <int K2>
+  __device__ static __forceinline__ void grp(const uint4& v, int kk, int m, int lane, uint32_t& c0, uint32_t& c1) {
+    grp_dec8<K2, kQ8Int>(v, kk, m, lane, c0, c1);
+  }
+  __device__ static __forceinline__ void mma(Acc (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    mma8(d, a, b);
+  }
+  __device__ static __forceinline__ void mma0(Acc (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    mma8_0(d, a, b);
+  }
+  __device__ static __forceinline__ void scale(float amax, float& inv, float& s) { q8_scale(amax, inv, s); }
+  __device__ static __forceinline__ uint32_t pack4(const float (&x)[4], float inv, int& sum) {
+    const int q0 = q8_round(x[0], inv), q1 = q8_round(x[1], inv), q2 = q8_round(x[2], inv), q3 = q8_round(x[3], inv);
+    sum += q0 + q1 + q2 + q3;
+    return __byte_perm(__byte_perm(q0, q1, 0x0040), __byte_perm(q2, q3, 0x0040), 0x5410);
+  }
+  __device__ static __forceinline__ float blk(float F, float s, Acc a) { return __fmaf_rn(s, float(a), F); }
+  __device__ static __forceinline__ float out(float F, float Z) { return q8_out(F, Z); }
+};
+template <>
+struct Q8<kQ8Fp8> {
+  using Acc = float;
+  static constexpr int kForm = kQ8Fp8;
+  static constexpr bool kZ = false;
+  template <int K>
+  __device__ static __forceinline__ void frag(const uint32_t (&w)[lane_words<K>()], int lane, uint32_t& c0,
+                                              uint32_t& c1) {
+    lane_frag8<K, kQ8Fp8>(w, lane, c0, c1);
+  }
+  template <int K2>
+  __device__ static __forceinline__ void grp(const uint4& v, int kk, int m, int lane, uint32_t& c0, uint32_t& c1) {
+    grp_dec8<K2, kQ8Fp8>(v, kk, m, lane, c0, c1);
+  }
+  __device__ static __forceinline__ void mma(Acc (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    mma_f8(d, a, b);
+  }
+  __device__ static __forceinline__ void mma0(Acc (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+    mma_f8_0(d, a, b);
+  }
+  __device__ static __forceinline__ void scale(float amax, float& inv, float& s) {
+    inv = amax > 0.f ? __fdiv_rn(448.f, amax) : 0.f;
+    s = __fdiv_rn(amax, 448.f);
+  }
+  __device__ static __forceinline__ uint32_t pack4(const float (&x)[4], float inv, int&) {
+    const uint32_t lo = __nv_cvt_float2_to_fp8x2(make_float2(__fmul_rn(x[0], inv), __fmul_rn(x[1], inv)),
+                                                 __NV_SATFINITE, __NV_E4M3);  // .x → low byte
+    const uint32_t hi = __nv_cvt_float2_to_fp8x2(make_float2(__fmul_rn(x[2], inv), __fmul_rn(x[3], inv)),
+                                                 __NV_SATFINITE, __NV_E4M3);
+    return (lo & 0xffffu) | (hi << 16);
+  }
+  __device__ static __forceinline__ float blk(float F, float s, Acc a) { return __fmaf_rn(s, a, F); }
+  __device__ static __forceinline__ float out(float F, float) { return F; }
+};
+using Q8I = Q8<kQ8Int>;
+using Q8F = Q8<kQ8Fp8>;
 
 }  // namespace PLUS_NS::exl3

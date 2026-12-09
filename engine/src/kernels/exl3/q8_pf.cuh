@@ -1,0 +1,340 @@
+// q8_pf.cuh — the 8-bit prefill kinds (included by exl3_impl.cuh after p1314_pf3.cuh): kExl3Prefill8 (int8, policy Q8I)
+// and kExl3PrefillF8 (fp8 e4m3, Q8F), a prompt chunk under a model's prefill_8bit setting (lossy). The numerics are
+// fmt_exl3.cuh "8-bit forms", followed exactly — one template on the policy Q:
+//   operand (rot_kernel): per row and 128-block of k the fp32 x = H128(x_in · suh) · kHad (no fp16 step), amax over the
+//     block → Q::scale (inv, s), the lane's 4 values → Q::pack4 (each byte a function of its value alone, so packing
+//     in k order and moving the bytes to q8_slot order gives the policy's bytes), stored in q8_slot order:
+//     ws = xq [M][in] bytes, then sz [in/128][M] {s, zs} (zs = s · Σq for int8, 0 for fp8);
+//   GEMM (kernel): per output and 128-block the block's 4 mma.m16n8k32 from 0 (A = xq by ldmatrix, B = Q::frag of the
+//     trellis tiles: n8 block 0 {T0.c0, T1.c0}, block 1 {T0.c1, T1.c1}), F = Q::blk(F, s, acc) from +0 over the
+//     blocks in order; int8 Z = Σ zs from +0 in block order; y = Q::out(F, Z); then the output transform
+//     (H · kHad · svh) and the store mode (finish_store).
+// A row's bits depend only on the row and the shape: batch invariant (any M, chunk, slab cut or row range gives the same
+// row); not the A16 kernels' bits.
+// Work placement (none of it changes bits): P1314's — CTA 128 rows × 128 columns (one output Hadamard block), 8 warps of
+// 128 rows × 16 columns (each trellis tile decoded once per 128 rows), 1 CTA an SM, k chunks of one 128-block (xq rows,
+// trellis tiles, the rows' {s, zs}) through a 3-stage cp.async ring (2 where 3 do not fit), the next k32 step's two
+// tiles decoded under the current step's MMAs, CTAs in groups of GM row blocks; the quantization in row slabs (each
+// GEMM slab a programmatic dependent of its quantization, which runs beside the previous slab's GEMM on the SMs that
+// slab leaves free: the GEMM's 231–243 registers leave no room for it on its own), the count by an estimate of waves
+// + exposed quantization. int8's s32 chain starts at 0x4B400000 (12582912 = 1.5 · 2^23 as fp32 bits): float(acc) is
+// then one fp32 subtraction instead of a quarter-rate conversion (|Σ| ≤ 128 · 127 · 128 < 2^22: the same exact
+// value). Store mode and slab mode are kernel arguments (one kernel per K and form).
+// Dead (12-09, same bits, measured at Ergo's shapes): CTA 128 × 64 halves as a 2-CTA cluster (epilogue through
+// distributed shared memory), 4 warps, 2 CTAs an SM at ≤ 168 registers so the quantization fits beside the GEMM — the
+// GEMM alone no faster (×1.9–2.4 of the 8-bit floor either way), with slabs 4–19 % slower.
+// Tiling after ExLlamaV3 quant/exl3_gemm_inner.cuh (MIT, Copyright (c) 2025 Turboderp) and TensorFold exl3_prompt.cuh
+// (Apache-2.0), as P1314.
+#pragma once
+
+namespace PLUS_NS {
+namespace {
+namespace q8 {
+
+using tiled::cp16;
+using tiled::cp_commit;
+using tiled::cp_wait;
+using tiled::ldsm4;
+
+constexpr int BM = 128, BK = 128, KT = BK / 16, NW = 8, NTH = 32 * NW, GM = 8, PS = 132, kMaxSlabs = 8, MI = BM / 16;
+constexpr int kMagicI = 0x4B400000;  // int8 chain start; as fp32: 12582912
+constexpr float kMagicF = 12582912.f;
+constexpr double kOpsSm = 2.3e12;    // slabs(): the GEMM's 8-bit MMA ops a second an SM (estimate)
+int g_slabs = 0;                     // exl3_test_q8: the slab count forced (tests; 0 = the estimate)
+
+template <int K>
+struct Lay {
+  static constexpr int TW = 8 * K, A_ST = BM * BK, B_ST = KT * 8 * TW * 4, Z_ST = BM * 8;
+  static constexpr int STAGE = A_ST + B_ST + Z_ST;
+  static constexpr int ST = 3 * STAGE <= 99 * 1024 ? 3 : 2;
+  static constexpr int EPI = BM * PS * 4 + BM * 4;  // the fp32 F tile + the rows' Z
+  static constexpr int SMEM = ST * STAGE > EPI ? ST * STAGE : EPI;
+};
+
+struct QArgs {
+  const unsigned char* xq;  // operand rows [M][in] (q8_slot order)
+  const float2* sz;         // {s, zs} [in/128][ldsz]
+  const uint32_t* t;        // trellis words
+  const half* svh;
+  void* y;
+  int M, in, out, ldsz, ldy;
+  int mode;                 // store: kF32 / kBF16 / kAcc
+  int pdl;                  // slab mode: launched as a programmatic dependent of its quantization
+  long long ks, bs;         // words between k tiles / between 128-column blocks (layout)
+};
+
+__device__ __forceinline__ void cp8(void* dst, const void* src) {
+  const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"(d), "l"(src));
+}
+// byte offset of xq piece (row r, 16-B piece ch) in a stage: ldmatrix's 8 rows hit 8 distinct 16-B bank groups
+__device__ __forceinline__ int aoff(int r, int ch) { return r * 128 + ((ch ^ (r & 7)) << 4); }
+// int8 chain's first MMA: d = A·B + 0x4B400000
+__device__ __forceinline__ void mma8_m(int (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2]) {
+  asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
+      : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(kMagicI));
+}
+
+template <int K, class Q>
+__global__ void __launch_bounds__(NTH, 1) kernel(QArgs a) {
+  if (a.pdl) pdl_wait(), pdl_launch();  // this slab's operand is complete; the next slab's quantization may start
+  using C = Lay<K>;
+  using Acc = typename Q::Acc;
+  constexpr bool kI = Q::kZ;  // int8: the zero-point term, the magic chain start
+  constexpr int TW = C::TW, ST = C::ST, LW = lane_words<K>(), BCH = 8 * TW / 4;  // BCH: 16-B pieces of a k tile's 8 tiles
+  extern __shared__ __align__(128) unsigned char sm[];
+  const int NB = a.out / 128, MB = (a.M + BM - 1) / BM, bid = blockIdx.x;
+  const int grp = bid / (GM * NB), fm = grp * GM, gm = min(MB - fm, GM), ig = bid % (GM * NB);
+  const int nb = ig / gm, m0 = (fm + ig % gm) * BM;
+  const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t4 = lane & 3;
+  const int nkc = a.in / BK;
+  const uint32_t* tb = a.t + size_t(nb) * a.bs;  // this column block's 8 tiles of a k tile are contiguous
+
+  auto load = [&](int c, int slot) {  // rows past M: clamped (computed, dropped)
+    unsigned char* st = sm + slot * C::STAGE;
+#pragma unroll
+    for (int j = 0; j < BM * 8 / NTH; ++j) {
+      const int idx = tid + j * NTH, r = idx >> 3, ch = idx & 7, row = min(m0 + r, a.M - 1);
+      cp16(st + aoff(r, ch), a.xq + size_t(row) * a.in + c * BK + ch * 16);
+    }
+    unsigned char* sb = st + C::A_ST;
+#pragma unroll
+    for (int j = 0; j < (KT * BCH + NTH - 1) / NTH; ++j) {
+      const int idx = tid + j * NTH;
+      if ((KT * BCH) % NTH == 0 || idx < KT * BCH) {
+        const int kk = idx / BCH, p = idx % BCH;
+        cp16(sb + (kk * 8 * TW + p * 4) * 4, tb + size_t(c * KT + kk) * size_t(a.ks) + p * 4);
+      }
+    }
+    if (tid < BM) cp8(st + C::A_ST + C::B_ST + tid * 8, a.sz + size_t(c) * a.ldsz + min(m0 + tid, a.M - 1));
+  };
+
+  float F[MI][2][4];
+#pragma unroll
+  for (int i = 0; i < MI; ++i)
+#pragma unroll
+    for (int n = 0; n < 2; ++n)
+#pragma unroll
+      for (int e = 0; e < 4; ++e) F[i][n][e] = 0.f;
+  float Z = 0.f;  // int8, threads < BM: row m0 + tid's Σ zs
+
+#pragma unroll
+  for (int s = 0; s < ST - 1; ++s) {
+    if (s < nkc) load(s, s);
+    cp_commit();
+  }
+#pragma unroll 1
+  for (int c = 0; c < nkc; ++c) {
+    cp_wait<ST - 2>();
+    __syncthreads();
+    if (c + ST - 1 < nkc) load(c + ST - 1, (c + ST - 1) % ST);
+    cp_commit();
+    const unsigned char* st = sm + (c % ST) * C::STAGE;
+    const uint32_t* sb = reinterpret_cast<const uint32_t*>(st + C::A_ST);
+    const float2* ssz = reinterpret_cast<const float2*>(st + C::A_ST + C::B_ST);
+    if constexpr (kI)
+      if (tid < BM) Z = __fadd_rn(Z, ssz[tid].y);
+    // this warp's column tile at k32 step j (k tiles 2j, 2j + 1) → B fragments of its two n8 blocks
+    auto dec2 = [&](int j, uint32_t (&b)[2][2]) {
+      uint32_t w0[LW], w1[LW], c00, c01, c10, c11;
+      lane_load<K>(sb + (2 * j * 8 + warp) * TW, lane, w0);
+      lane_load<K>(sb + ((2 * j + 1) * 8 + warp) * TW, lane, w1);
+      Q::template frag<K>(w0, lane, c00, c01);
+      Q::template frag<K>(w1, lane, c10, c11);
+      b[0][0] = c00, b[0][1] = c10, b[1][0] = c01, b[1][1] = c11;
+    };
+    uint32_t bc[2][2], bn[2][2];
+    dec2(0, bc);
+    Acc acc[MI][2][4];
+#pragma unroll
+    for (int j = 0; j < KT / 2; ++j) {
+      if (j + 1 < KT / 2) dec2(j + 1, bn);  // under this step's MMAs
+#pragma unroll
+      for (int i = 0; i < MI; ++i) {
+        uint32_t af[4];
+        ldsm4(af, st + aoff(i * 16 + (lane & 15), 2 * j + (lane >> 4)));
+#pragma unroll
+        for (int n = 0; n < 2; ++n) {
+          if (j == 0) {
+            if constexpr (kI) mma8_m(acc[i][n], af, bc[n]);
+            else Q::mma0(acc[i][n], af, bc[n]);
+          } else {
+            Q::mma(acc[i][n], af, bc[n]);
+          }
+        }
+      }
+      if (j + 1 < KT / 2) {
+#pragma unroll
+        for (int n = 0; n < 2; ++n) bc[n][0] = bn[n][0], bc[n][1] = bn[n][1];
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < MI; ++i) {
+      const float s0 = ssz[i * 16 + g].x, s1 = ssz[i * 16 + g + 8].x;  // rows g, g + 8 of m16 tile i
+#pragma unroll
+      for (int n = 0; n < 2; ++n)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+          const float s = e < 2 ? s0 : s1;
+          if constexpr (kI) F[i][n][e] = __fmaf_rn(s, __fsub_rn(__int_as_float(acc[i][n][e]), kMagicF), F[i][n][e]);
+          else F[i][n][e] = Q::blk(F[i][n][e], s, acc[i][n][e]);
+        }
+    }
+  }
+  cp_wait<0>();
+  __syncthreads();
+
+  float* P = reinterpret_cast<float*>(sm);
+  float* Zs = P + BM * PS;
+  if constexpr (kI)
+    if (tid < BM) Zs[tid] = Z;
+#pragma unroll
+  for (int i = 0; i < MI; ++i)
+#pragma unroll
+    for (int n = 0; n < 2; ++n) {
+      const int row = i * 16 + g, col = warp * 16 + n * 8 + 2 * t4;
+      *reinterpret_cast<float2*>(P + row * PS + col) = make_float2(F[i][n][0], F[i][n][1]);
+      *reinterpret_cast<float2*>(P + (row + 8) * PS + col) = make_float2(F[i][n][2], F[i][n][3]);
+    }
+  __syncthreads();
+  const int col = nb * 128 + 4 * lane;
+  for (int r = warp; r < BM && m0 + r < a.M; r += NW) {
+    const float4 u = *reinterpret_cast<const float4*>(P + r * PS + 4 * lane);
+    const float z = kI ? Zs[r] : 0.f;
+    float v[4] = {Q::out(u.x, z), Q::out(u.y, z), Q::out(u.z, z), Q::out(u.w, z)};
+    const size_t at = size_t(m0 + r) * a.ldy + col;
+    if (a.mode == kF32) finish_store<kF32>(v, lane, a.svh, col, a.y, at);
+    else if (a.mode == kBF16) finish_store<kBF16>(v, lane, a.svh, col, a.y, at);
+    else finish_store<kAcc>(v, lane, a.svh, col, a.y, at);
+  }
+}
+
+// The operand of rows [0, gridDim.y): xq (q8_slot order) and sz [in/128][ldsz]. In slab mode (launched as a
+// programmatic dependent of the previous slab's GEMM; x is older than both) it lets its GEMM launch at once and CTA
+// (0, 0) exits only after the previous GEMM (a GEMM's completion implies every earlier slab's).
+template <class XT, class Q>
+__global__ void __launch_bounds__(128) rot_kernel(const XT* x, int ldx, const half* suh, unsigned char* xq, float2* sz,
+                                                  int in, int ldsz) {
+  pdl_launch();
+  const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), row = blockIdx.y, lane = threadIdx.x & 31;
+  if (blk * 128 < in) {
+    float v[4], su[4];
+    load4(x + size_t(row) * ldx + blk * 128 + 4 * lane, v);
+    load4(suh + blk * 128 + 4 * lane, su);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], su[j]);
+    fwht128(v, lane);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], kHad);
+    const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(m)));  // |x| bits order as floats
+    float inv, s;
+    Q::scale(amax, inv, s);
+    int sum = 0;
+    const uint32_t b = Q::pack4(v, inv, sum);  // bytes of k = 4·lane + 0 … 3
+    // q8_slot order: lane (G, t) stores storage word t of 16-group G, k = 2t + {0, 1, 8, 9}: bytes 2(t & 1) + {0, 1}
+    // of lanes 4G + t / 2 and 4G + t / 2 + 2
+    const int t = lane & 3, src = (lane & ~3) | (t >> 1);
+    const uint32_t wa = __shfl_sync(0xffffffffu, b, src), wb = __shfl_sync(0xffffffffu, b, src + 2);
+    *reinterpret_cast<uint32_t*>(xq + size_t(row) * in + blk * 128 + 4 * lane) =
+        __byte_perm(wa, wb, (t & 1) ? 0x7632 : 0x5410);
+    float zs = 0.f;
+    if constexpr (Q::kZ) zs = __fmul_rn(s, float(__reduce_add_sync(0xffffffffu, sum)));
+    if (lane == 0) sz[size_t(blk) * ldsz + row] = make_float2(s, zs);
+  }
+  if (blockIdx.x == 0 && blockIdx.y == 0) pdl_wait();
+}
+
+template <int K>
+void init_k() {
+  CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8I>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8F>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
+}
+void init() {
+  static std::once_flag once;
+  std::call_once(once, [] { init_k<4>(), init_k<5>(), init_k<6>(), init_k<7>(), init_k<8>(); });
+}
+
+// Row slabs (shape and M; rows are independent, so never the bits): n slabs of cdiv(row blocks, n) row blocks (the last
+// the rest), n ≤ kMaxSlabs, with the least estimated time — slab 0's quantization, then each GEMM slab starting when the
+// previous one has ended and its own quantization (run beside the previous GEMM) is done, waves of 128 × 128 × in at
+// kOpsSm an SM, the quantization's bytes (x in, one byte out) at 237.6 GB/s
+int slabs(int M, int in, int out, int xbytes) {
+  const int mb = cdiv(M, BM), nb = out / 128, slots = pf::sms();
+  if (g_slabs) return std::min(g_slabs, mb);
+  const double wave = 2.0 * BM * 128 * in / kOpsSm, rb = (xbytes + 1.0) * BM * in / 237.6e9;  // rb: a row block
+  auto gemm = [&](int s) { return cdiv(s * nb, slots) * wave; };
+  int best = 1;
+  double bt = 1e30;
+  for (int n = 1; n <= kMaxSlabs && n <= mb; ++n) {
+    const int rs = cdiv(mb, n);
+    if ((n - 1) * rs >= mb) continue;  // an empty slab
+    double t = rb * rs;
+    for (int i = 0; i < n; ++i) {
+      const int s = std::min(rs, mb - i * rs), nx = i + 1 < n ? std::min(rs, mb - (i + 1) * rs) : 0;
+      t += std::max(gemm(s), rb * nx);
+    }
+    if (t < bt * 0.999) best = n, bt = t;
+  }
+  return best;
+}
+
+template <class XT, class Q>
+void quantize(const Exl3Lin& w, const XT* x, int rows, int ldx, unsigned char* xq, float2* sz, int ldsz, bool pdl,
+              cudaStream_t st) {
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3(cdiv(w.in / 128, 4), rows);
+  cfg.blockDim = dim3(128);
+  cfg.stream = st;
+  cudaLaunchAttribute at;
+  at.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  at.val.programmaticStreamSerializationAllowed = 1;
+  cfg.attrs = &at;
+  cfg.numAttrs = pdl ? 1 : 0;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, rot_kernel<XT, Q>, x, ldx, w.suh, xq, sz, w.in, ldsz));
+}
+
+// The call (an 8-bit prefill kind, any M; ws = xq [M][in] bytes, then sz [in/128][M] float2: M·in·(1 + 1/16) bytes,
+// within exl3_ws_bytes' M·in·2)
+template <int K, class XT, class Q>
+void run(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, int mode, cudaStream_t st, void* ws) {
+  init();
+  auto* xq = static_cast<unsigned char*>(ws);
+  auto* sz = reinterpret_cast<float2*>(xq + size_t(M) * w.in);
+  QArgs a{xq, sz, reinterpret_cast<const uint32_t*>(w.trellis), w.svh, y, M, w.in, w.out, M, ldy, mode, 0, 0, 0};
+  strides(w, a.ks, a.bs);
+  const int ns = slabs(M, w.in, w.out, int(sizeof(XT))), rs = cdiv(cdiv(M, BM), ns) * BM;
+  for (int i = 0; i < ns; ++i) {
+    const int r0 = i * rs, rows = std::min(rs, M - r0);
+    if (rows <= 0) break;
+    quantize<XT, Q>(w, x + size_t(r0) * ldx, rows, ldx, xq + size_t(r0) * w.in, sz + r0, M, i > 0, st);
+    QArgs b = a;
+    b.xq = xq + size_t(r0) * w.in, b.sz = sz + r0, b.M = rows, b.pdl = ns > 1;
+    b.y = mode == kBF16 ? static_cast<void*>(static_cast<bf16*>(y) + size_t(r0) * ldy)
+                        : static_cast<void*>(static_cast<float*>(y) + size_t(r0) * ldy);
+    cudaLaunchConfig_t cfg = {};
+    cfg.gridDim = dim3((w.out / 128) * cdiv(rows, BM));
+    cfg.blockDim = dim3(NTH);
+    cfg.dynamicSmemBytes = Lay<K>::SMEM;
+    cfg.stream = st;
+    cudaLaunchAttribute at;
+    at.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    at.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = &at;
+    cfg.numAttrs = ns > 1 ? 1 : 0;
+    CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, Q>, b));
+  }
+}
+template <class XT, class Q>
+void run_bits(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, int mode, cudaStream_t st, void* ws) {
+  if (w.bits == 4) run<4, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
+  else if (w.bits == 5) run<5, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
+  else if (w.bits == 6) run<6, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
+  else if (w.bits == 7) run<7, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
+  else run<8, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
+}
+
+}  // namespace q8
+}  // namespace
+}  // namespace PLUS_NS

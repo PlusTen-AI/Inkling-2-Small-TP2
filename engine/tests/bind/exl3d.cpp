@@ -1,8 +1,8 @@
 // Test binding for the EXL3 dense linear library (kernels/exl3/exl3_dense.h; kernels: tests/bind/exl3d_k.cu), for
 // engine/tests/test_exl3d.py and lib_check.py (family exl3d): the calls by kind and output mode, the pair / epilogue
-// entries, W' and xh, the switches, and the call into an allocated-before workspace (graph capture for timing). HY4's
-// kernels (test_exl3d.py --prep stages them; their TU defines exl3d_hy4::*) are reached through weak symbols: absent
-// in builds without that TU (hy4_has() false).
+// entries, W' and xh, the 8-bit kinds' operand, the switches, and the call into an allocated-before workspace (graph
+// capture for timing). HY4's kernels (test_exl3d.py --prep stages them; their TU defines exl3d_hy4::*) are reached
+// through weak symbols: absent in builds without that TU (hy4_has() false).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
 
@@ -153,6 +153,22 @@ torch::Tensor rotate(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, tor
   else P::exl3_rotate(w, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)), o, cur());
   return xh;
 }
+#if __has_include("kernels/exl3/q8_pf.cuh")  // the 8-bit kinds (a tree that has them; lib_check's base may not)
+#define EXL3D_Q8 1
+// the 8-bit kinds' operand (kind 2 int8 / 3 fp8): [xq [M, in] uint8 (q8_slot order), sz [in/128, M, 2] fp32 {s, zs}]
+std::vector<torch::Tensor> rotate8(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, int kind) {
+  const auto w = lin(tr, suh, svh);
+  const int M = int(x.size(0));
+  TORCH_CHECK(x.stride(1) == 1 && x.size(1) == w.in, "x [M, in]");
+  auto xq = torch::empty({M, w.in}, x.options().dtype(torch::kUInt8));
+  auto sz = torch::empty({w.in / 128, M, 2}, x.options().dtype(torch::kFloat32));
+  auto* q = xq.data_ptr<uint8_t>();
+  if (x.scalar_type() == torch::kFloat32)
+    P::exl3_rotate8(w, kind, x.data_ptr<float>(), M, int(x.stride(0)), q, sz.data_ptr<float>(), cur());
+  else P::exl3_rotate8(w, kind, reinterpret_cast<const bf16*>(x.data_ptr()), M, int(x.stride(0)), q, sz.data_ptr<float>(), cur());
+  return {xq, sz};
+}
+#endif
 torch::Tensor reconstruct(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, int how) {
   const auto w = lin(tr, suh, svh);
   auto wp = torch::empty({w.in, w.out}, tr.options().dtype(torch::kHalf));
@@ -215,6 +231,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pair", &pair, py::arg("op"), py::arg("ta"), py::arg("tb"), py::arg("x"), py::arg("kind"),
         py::arg("y0") = py::none(), py::arg("ldy") = 0, py::arg("off") = 0);
   m.def("rotate", &rotate);
+#ifdef EXL3D_Q8
+  m.def("rotate8", &rotate8);
+  m.def("q8_slabs", &P::exl3_test_q8);
+#endif
   m.def("reconstruct", &reconstruct);
   m.def("hy4_has", &hy4_has);
   m.def("hy4_linear", &hy4_linear, py::arg("tr"), py::arg("suh"), py::arg("svh"), py::arg("x"), py::arg("dec"),

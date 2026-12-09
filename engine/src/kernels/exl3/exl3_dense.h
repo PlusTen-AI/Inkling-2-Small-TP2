@@ -23,6 +23,12 @@
 //     Exl3Model::pf2: HY4 P1308) under the prefill rule: per output and 64-k piece one 4-MMA chain from +0, the pieces
 //     summed in order in fp32 (deterministic, any chunk / row order gives the same row; not the dec bits); the other
 //     shapes P1304's 64-row tiles (the dec chain, the dec bits). Without a workspace a call runs the dec chain.
+//   kExl3Prefill8 / kExl3PrefillF8 (prompt chunks under a model's prefill_8bit setting "int8" / "fp8"; lossy, no engine
+//     passes them by default): with a workspace, at any M, q8_pf.cuh — the operand per row and 128-block of k from the
+//     fp32 rotation (no fp16 step) as int8 / e4m3 with one scale (+ the int8 zero-point sum), the weights' 8-bit form
+//     decoded in registers, per output and block 4 mma.m16n8k32 from 0, the blocks folded in order in fp32
+//     (fmt_exl3.cuh "8-bit forms", policies Q8I / Q8F) — a row's bits depend only on the row and the shape (batch
+//     invariant), not the A16 bits. Without a workspace: the dec chain (as kExl3Prefill).
 //
 // Kernel ladder (docs/ladder.md) — Family: format linear  Format: EXL3 mul1, K 4–8, A16  Regimes: decode ≤16 | mid
 // 17–128 | prefill >128 (long ctx: n/a)
@@ -37,6 +43,9 @@
 //   - P1313 (off by default; 1 … 64 rows of split shapes ≤ 8192 outputs, by its table): rows rotated once by a
 //     programmatic-dependent kernel, CTA = column block × group over all row tiles, the weight stream started before
 //     the wait with L2 bulk prefetches k rows ahead (DRAM never waits on registers or the rotation) (p1313_dk.cuh);
+//   - 8-bit prefill kinds (q8_pf.cuh): P1314's CTA and warp shapes with mma.m16n8k32 s8 / e4m3 (2× the f16 rate on
+//     GB10), k chunks of one 128-block, the next k32 step's tiles decoded under the current MMAs, the quantization in
+//     row slabs under the GEMM;
 //   - prefill: 64 × 128 / 128 × 128 tiles, 3-stage cp.async rings, rotation in row slabs under the GEMM (P1304 /
 //     P1308); P1314 (off by default) P1304's chain in 128 × 128 CTAs of 128-row warps, 4 stages, cost-chosen slabs;
 //   - PDL entry (Exl3Model::pdl: the weights requested before griddepcontrol.wait, x read / y written after it);
@@ -59,7 +68,10 @@
 
 namespace PLUS_NS {
 
-enum Exl3Kind : int { kExl3Dec = 0, kExl3Prefill = 1 };  // the step's kind: verify / draft / decode vs prompt chunk
+// the step's kind: verify / draft / decode vs prompt chunk; kExl3Prefill8 / kExl3PrefillF8: a prompt chunk under the
+// model's prefill_8bit setting "int8" / "fp8" (lossy: 8-bit weights and activations, fmt_exl3.cuh "8-bit forms" Q8I /
+// Q8F; no engine passes them by default)
+enum Exl3Kind : int { kExl3Dec = 0, kExl3Prefill = 1, kExl3Prefill8 = 2, kExl3PrefillF8 = 3 };
 enum Exl3Cb : int { kExl3Mul1 = 2 };                     // exllamav3's codebook number (fmt_exl3.cuh exl3::kMul1)
 
 // One rank's slice of an EXL3 linear (K = in, N = out in the usual GEMM names; bits = the trellis' K).
@@ -98,8 +110,9 @@ constexpr int kExl3MidRows = 128;  // dec kind: the mid kernels up to this M (ab
 
 // Groups S of a shape (1, 2, 3, 4, 6 or 8): the K split of the dec chain — part of the numerics, shape only
 int exl3_split(int in, int out);
-// Workspace bytes for any call of up to M rows on w, either kind (reserve per stream at load: the max over the stream's
-// matrices at its largest M, whatever the switches; a call never allocates). nullptr ws: the cluster kernel, dec bits.
+// Workspace bytes for any call of up to M rows on w, any kind (reserve per stream at load: the max over the stream's
+// matrices at its largest M, whatever the switches; a call never allocates; the 8-bit kinds use M·in·(1 + 1/16) of the
+// prefill kinds' M·in·2). nullptr ws: the cluster kernel, dec bits.
 size_t exl3_ws_bytes(const Exl3Lin& w, int M);
 size_t exl3_ws_bytes2(const Exl3Lin& a, const Exl3Lin& b, int M);  // a pair call (exl3_linear2 …)
 
@@ -151,5 +164,11 @@ void exl3_test_force(int mid_variant, int pf2_rows);
 // P1313's placement (tests; all the same bits): L2 prefetch k rows ahead; rot 0 its table, 1 / 2 every call of ≤ 64
 // rows of its shapes, the standard / LITE register config at one row tile
 void exl3_test_dk(int pfa, int rot);
+// The 8-bit kinds (tests): the operand of kind kExl3Prefill8 / kExl3PrefillF8 as the call computes it — xq [M, in]
+// bytes (int8 / e4m3, q8_slot order inside each 16-group), sz [in/128][M][2] fp32 {s, zs} (zs 0 for fp8); the row
+// slab count forced (0 the estimate; every count the same bits)
+void exl3_rotate8(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s);
+void exl3_rotate8(const Exl3Lin& w, int kind, const float* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s);
+void exl3_test_q8(int slabs);
 
 }  // namespace PLUS_NS
