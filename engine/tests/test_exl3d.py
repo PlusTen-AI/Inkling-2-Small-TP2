@@ -20,7 +20,11 @@ Per shape (default: one TP4 rank of Ergo — wqkv, wo, shared up / down at K 6 a
      and partials + finish), w2, mid / mid_fr / mid_tk, P1304, P1308, tiled (switches off), the pair / epilogue finishes
   --dk (node, no HY4 staging needed): the off-by-default P1313 (dec kind ≤ 64 rows) and P1314 (prefill kind) against
      the current paths at Ergo's TP4 shapes — bitwise at M 1 / 4 / 8 / 9 / 16 / 32 / 36 and prefill 2048 / 300, then µs
-     and Ergo's 64-layer sums (dk_main)"""
+     and Ergo's 64-layer sums (dk_main)
+  --q8 (node, no HY4 staging): the 8-bit prefill kinds (kExl3Prefill8 int8, kExl3PrefillF8 fp8; q8_pf.cuh) at Ergo's
+     TP4 shapes, Ergo's switches (P1300–P1314 on) for the A16 side — operand == the rule bitwise, y vs fp64 of the
+     8-bit formula, rel rms vs A16, batch invariance and output modes bitwise, µs at M 4096 / 2048 vs the 8-bit FLOP
+     floor (q8_main)"""
 import argparse
 import os
 import re
@@ -42,6 +46,7 @@ ap.add_argument("--no-time", action="store_true")
 ap.add_argument("--build", action="store_true", help="compile only")
 ap.add_argument("--dk", action="store_true", help="P1313 / P1314 (off by default) vs the current paths: bits, µs")
 ap.add_argument("--dk-var", default="dk", help="--dk: the P1313 placements timed beside the current path (dk std lite)")
+ap.add_argument("--q8", action="store_true", help="the 8-bit prefill kinds (int8 / fp8): operand, formula, bits, µs")
 a = ap.parse_args()
 
 # ---- Mac: HY4's sources, staged -------------------------------------------------------------------------------------
@@ -161,7 +166,7 @@ sys.path.insert(0, STAGE)
 import ext  # noqa: E402
 
 LOG = os.path.join(ext.CACHE, "exl3d-build.log")
-if a.dk:  # the library alone (no HY4 TU): its new paths against its current ones
+if a.dk or a.q8:  # the library alone (no HY4 TU): its new paths against its current ones
     try:
         X = ext.load("exl3d", ["tests/bind/exl3d_k.cu"], log=LOG)
     except Exception:
@@ -380,8 +385,155 @@ def dk_main():
             print(f"[dk] step M {M} (ms, 64 layers; floor qkv+o {fa:.2f} shared {fs:.2f}): " + " · ".join(cells))
 
 
+def q8_main():
+    """--q8: kExl3Prefill8 (int8) and kExl3PrefillF8 (fp8) at Ergo's TP4 shapes (fmt_exl3.cuh "8-bit forms"):
+      operand: rotate8 == the rule bitwise (fp32 rotation with the kernel's butterflies, amax, inv / s, rint or e4m3,
+        q8_slot order, s, zs) at M 256;
+      y (fp32, M 256) vs fp64 of the formula on those operands and the weights' 8-bit form taken from W' (int8: s from
+        v = fp16((1024 + s)·k_inv + k_bias), q = ((s + 2) >> 2) − 128; fp8: e4m3(v)): max |Δ| / max |y|, rel rms; rel
+        rms vs the A16 prefill kernel (information);
+      bitwise: a row alone, rows [1000, 1200), 2 × 2048, three ragged ranges (P4500 lanes) and forced slab counts 1 / 8
+        == M 4096; bf16 == bf16(fp32), acc == y0 + fp32, an output row stride, x fp32 == x bf16 (M 300);
+      µs a call (graph, bf16 out) at M 4096 / 2048: A16 (Ergo's path) · int8 · fp8 · int8 one slab · int8 operand alone,
+        vs the 8-bit FLOP floor 2·M·in·out / 206e12; Ergo's 64-layer sums."""
+    X.set_model([True] * 15)  # Ergo's switches: the A16 prefill paths it runs (P1308 dense, P1314 the rest)
+    I8, F8 = 2, 3
+    FORMS = (("int8", I8), ("fp8", F8))
+    KI, KB = 0.00676727294921875, -10.3828125  # mul1: v = fp16((1024 + s) · k_inv + k_bias) (fp16 0x1eee, 0xc931)
+    QA = float(torch.tensor(0.027069091796875, dtype=torch.float32))  # kQ8A, kQ8B as the kernel's fp32
+    QB = float(torch.tensor(0.008335472, dtype=torch.float32))
+    HAD = torch.tensor(0.088388347648, dtype=torch.float32, device=dev)
+    shapes = [("wqkv", 8192, 2560, 6), ("wqkv", 8192, 2560, 5), ("wo", 2048, 8192, 6), ("wo", 2048, 8192, 5),
+              ("sh", 8192, 2048, 6), ("sh", 8192, 2048, 5), ("dense", 8192, 8192, 6)]
+    if a.shapes != "ergo":
+        shapes = [s for s in shapes if f"{s[0]}{s[3]}" in a.shapes.split(",")]
+
+    def slot(n):  # q8_slot: storage position of k
+        k = torch.arange(n, device=dev)
+        return (k & ~15) | (((k & 7) >> 1) << 2) | (k & 1) | (((k & 15) >> 3) << 1)
+
+    def operand(x, suh, form):  # the rule in torch: q (int8: float values; fp8: e4m3) [M, nb, 128], s, zs
+        M, k = x.shape
+        v = (fwht64(x.float() * suh.float()) * HAD).view(M, k // 128, 128)
+        amax = v.abs().amax(-1)
+        lim = 127.0 if form == "int8" else 448.0
+        lt = torch.full_like(amax, lim)  # tensor / tensor: correctly rounded (a CPU scalar operand → · reciprocal)
+        inv = torch.where(amax > 0, lt / amax, torch.zeros_like(amax))
+        s = amax / lt
+        y = v * inv[..., None]
+        if form == "int8":
+            q = torch.round(y)
+            return q, s, s * q.sum(-1)
+        return y.to(torch.float8_e4m3fn), s, torch.zeros_like(s)
+
+    def window(full, ref, n):  # the window [n, 2n) of [M, 2n] rows == ref, the rest the sentinel
+        sent = torch.tensor(-1e30, device=dev).to(full.dtype)
+        return same(full[:, n:].contiguous(), ref) and bool((full[:, :n] == sent).all())
+
+    T = {}
+    for name, k, n, bits in shapes:
+        tag = f"{name} K{bits} {k}→{n}"
+        tr, suh, svh = W = gen(f"q8 {tag}", k, n, bits)
+        x = XS[k]
+        wp = X.reconstruct(tr, suh, svh, 0).double()
+        t = (wp - KB) / KI - 1024
+        sw = torch.round(t)
+        okw = (t - sw).abs().max().item() < 0.25 and sw.min().item() >= 0 and sw.max().item() <= 1020
+        check(okw, f"{tag} W' on the mul1 grid")
+        WQ = {"int8": torch.floor((sw + 2) / 4) - 128, "fp8": wp.float().to(torch.float8_e4m3fn).double()}
+        del t, sw
+        M = 256
+        xs = x[:M]
+        y16 = X.linear(*W, xs, PF, 0).double()
+        sl = slot(k)
+        for form, kind in FORMS:
+            q, s, zs = operand(xs, suh, form)
+            xq, sz = X.rotate8(*W, xs, kind)
+            xn = xq[:, sl]
+            if form == "int8":
+                okq = same(xn.view(torch.int8), q.reshape(M, k).to(torch.int8))
+            else:
+                okq = same(xn, q.reshape(M, k).view(torch.uint8))
+            oks = same(sz[..., 0].t().contiguous(), s) and same(sz[..., 1].t().contiguous(), zs)
+            qd = q.double() if form == "int8" else q.to(torch.float32).double()
+            yp = (qd * s.double()[..., None]).reshape(M, k) @ WQ[form]
+            if form == "int8":
+                yp = QA * yp + QB * (s.double() * q.sum(-1).double()).sum(-1, keepdim=True)
+            ref = fwht64(yp) * HAD.double() * svh.double()
+            y = X.linear(*W, xs, kind, 0).double()
+            d = y - ref
+            mx = (d.abs().max() / ref.abs().max()).item()
+            rr = (d.pow(2).mean().sqrt() / ref.pow(2).mean().sqrt()).item()
+            r16 = ((y - y16).pow(2).mean().sqrt() / y16.pow(2).mean().sqrt()).item()
+            T[(name, bits, form, "err")] = (mx, rr, r16)
+            # bitwise: invariance and output modes
+            Y = X.linear(*W, x, kind, 0)
+            inv = [same(X.linear(*W, x[100:101], kind, 0)[0], Y[100]),
+                   same(X.linear(*W, x[1000:1200], kind, 0), Y[1000:1200]),
+                   same(torch.cat([X.linear(*W, x[:2048], kind, 0), X.linear(*W, x[2048:], kind, 0)]), Y),
+                   same(torch.cat([X.linear(*W, x[r0:r1], kind, 0) for r0, r1 in ((0, 1365), (1365, 2730), (2730, 4096))]), Y)]
+            for ns in (1, 8):
+                X.q8_slabs(ns)
+                inv.append(same(X.linear(*W, x, kind, 0), Y))
+            X.q8_slabs(0)
+            y32 = Y[:300]
+            y0 = Y0[:300, :n].contiguous()
+            modes = [same(X.linear(*W, x[:300], kind, 1), y32.bfloat16()),
+                     same(X.linear(*W, x[:300], kind, 2, y0=y0), y0 + y32),
+                     window(X.linear(*W, x[:300], kind, 0, ldy=2 * n, off=n), y32, n),
+                     same(X.linear(*W, x[:300].float(), kind, 0), y32)]
+            print(f"[q8] {tag} {form}: operand {check(okq and oks, f'{tag} {form} operand')} · y vs fp64 max {mx:.2e} "
+                  f"rms {rr:.2e} {check(mx < 1e-4, f'{tag} {form} error')} · rel rms vs A16 {r16:.4f} · row / 200 rows / "
+                  f"2×2048 / 3 ranges / slabs 1, 8 == 4096 {check(all(inv), f'{tag} {form} invariance')} · bf16 / acc / "
+                  f"ldy / x fp32 {check(all(modes), f'{tag} {form} modes')}")
+            del Y, y, d, ref, yp, xq, sz, xn, q
+        del WQ, wp, y16
+        if not a.no_time:
+            for M in (4096, 2048):
+                T[(name, bits, "a16", M)] = bench([W], x, PF, M, n)
+                for form, kind in FORMS:
+                    T[(name, bits, form, M)] = bench([W], x, kind, M, n)
+                X.q8_slabs(1)
+                T[(name, bits, "int8 1", M)] = bench([W], x, I8, M, n)
+                X.q8_slabs(0)
+                xs = x[:M]
+                X.rotate8(*W, xs, I8)
+                torch.cuda.synchronize()
+                e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+                e0.record()
+                for _ in range(10):
+                    X.rotate8(*W, xs, I8)
+                e1.record()
+                e1.synchronize()
+                T[(name, bits, "quant", M)] = e0.elapsed_time(e1) * 100
+                fl = 2.0 * M * k * n / 206e6
+                g = lambda v: T[(name, bits, v, M)]  # noqa: E731
+                print(f"[q8] {tag} M {M} µs: A16 {g('a16'):.1f} · int8 {g('int8'):.1f} (×{g('a16') / g('int8'):.2f}) · "
+                      f"fp8 {g('fp8'):.1f} (×{g('a16') / g('fp8'):.2f}) · floor8 {fl:.1f} (int8 ×{g('int8') / fl:.2f}) · "
+                      f"int8 one slab {g('int8 1'):.1f} = operand {g('quant'):.1f} + GEMM ~{g('int8 1') - g('quant'):.1f} "
+                      f"(×{(g('int8 1') - g('quant')) / fl:.2f})")
+        del W, tr
+        torch.cuda.empty_cache()
+    if not a.no_time and len(shapes) == 7:  # Ergo's 64 layers (ms a chunk): attention K 6 in layers 0–6, shared in 1–6
+        for M in (4096, 2048):
+            cells = []
+            for v in ("a16", "int8", "fp8"):
+                g = lambda nm, b: T[(nm, b, v, M)]  # noqa: E731
+                at = 7 * (g("wqkv", 6) + g("wo", 6)) + 57 * (g("wqkv", 5) + g("wo", 5))
+                sh = 6 * 2 * g("sh", 6) + 57 * 2 * g("sh", 5)
+                cells.append(f"{v} qkv+o {at / 1e3:.1f} shared {sh / 1e3:.1f} dense {2 * g('dense', 6) / 1e3:.1f} "
+                             f"Σ {(at + sh + 2 * g('dense', 6)) / 1e3:.1f}")
+            f = lambda kk, nn: 2.0 * M * kk * nn / 206e9  # noqa: E731
+            fs = 64 * (f(8192, 2560) + f(2048, 8192)) + 126 * f(8192, 2048) + 2 * f(8192, 8192)
+            print(f"[q8] step M {M} (ms, 64 layers; floor8 Σ {fs:.1f}): " + " · ".join(cells))
+
+
 if a.dk:
     dk_main()
+    print(f"[exl3d] {'FAIL: ' + '; '.join(FAIL) if FAIL else 'OK: all checks passed'}")
+    sys.exit(1 if FAIL else 0)
+if a.q8:
+    q8_main()
     print(f"[exl3d] {'FAIL: ' + '; '.join(FAIL) if FAIL else 'OK: all checks passed'}")
     sys.exit(1 if FAIL else 0)
 

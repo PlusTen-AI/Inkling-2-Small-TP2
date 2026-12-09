@@ -23,21 +23,24 @@ checkpoint is taken on purpose and can be switched off: the attention projection
 > **Installing this with an AI agent?** Point it at [AGENTS.md](AGENTS.md): every step, how to check it, and when to
 > stop and ask you. Agents: start there.
 
-```
-┌──────────────────────────────────────────────────────────────────┬───────────────────────┐
-│ Inkling-2-Small on 2x DGX Spark · 131K-token context             │            plus 1.1.0 │
-├──────────────────────────────────────────────────────────────────┼───────────────────────┤
-│ one agent writing                                                │            51.0 tok/s │
-│   code                                                           │              69 tok/s │
-│ four agents at once, total                                       │            94.7 tok/s │
-│   code                                                           │             140 tok/s │
-│ reading a 128K prompt                                            │    2,057 tok/s · 63 s │
-│ an agent's next turn after a tool result                         │  7.4 s to first token │
-│ context a request · in the shared KV pool (6 GiB kept free)      │     1,048,576 · ~1.2M │
-└──────────────────────────────────────────────────────────────────┴───────────────────────┘
-  server/bench_lite.py · effort high · default sampling (T 1.0, top_p 1) · seed 1
-  INT8 on · measured with INT4 KV (1.1.0); FP8 KV is the default since 1.1.1
-```
+**Decode on 2x DGX Spark, tok/s** (plus 1.1.0 · `server/bench_lite.py` · 131K-token context · effort high · default
+sampling T 1.0, top_p 1 · seed 1)
+
+| | one agent | four agents at once, total |
+| --- | ---: | ---: |
+| writing | **51.0** | **94.7** |
+| code | 69 | 140 |
+
+**Prompts** (plus 1.1.0 · `server/bench_lite.py`)
+
+| | tok/s | first token |
+| --- | ---: | ---: |
+| reading a 128K prompt | **2,057** | 63 s |
+| an agent's next turn after a tool result | | **7.4 s** |
+
+Context: **1,048,576** tokens a request · **~1.2M** in the shared KV pool (6 GiB kept free).
+
+INT8 on · measured with INT4 KV (1.1.0); FP8 KV is the default since 1.1.1
 
 ```sh
 git clone https://github.com/PlusTen-AI/Inkling-2-Small-TP2.git && cd Inkling-2-Small-TP2
@@ -49,7 +52,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.1.8** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
+**Engine: Plus 1.1.9** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
 model. It serves [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)
 (`885d78b`) as quantized by Mia's AI Lab
 ([`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw),
@@ -111,19 +114,17 @@ rule rejects), numeric `reasoning_effort` values (named levels only).
 
 ## Weights
 
-```
-┌───────────────────────────────────────┬───────────┬────────────────────────┬─────────────┐
-│ weights (Mia's AI Lab)                │  download │  experts · attn · head │ KLD vs BF16 │
-├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
-│ EXL3 2.55 bpw · d67aa25               │   191 GiB │     EXL3 · INT8 · INT8 │     0.0086¹ │
-└───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
-  experts EXL3 (mcg codebook) 2/2/3, 2/2/4 or 3/3/3 bits a layer (gate/up/down)
-  attn: INT8 group-32 copies · head: INT8 copy · `[model] int8 = false`: both bf16
-  vision tower bf16 · the rest as stored
-  ¹ Mia's AI Lab's measurement of the EXL3 experts. The INT8 copies add 0.0012 (mean;
-    max 0.009, top-1 28 of 28) against the same model with bf16 attention and head,
-    measured once on the reference forward (2026-12-03).
-```
+**Weights** (Mia's AI Lab)
+
+| checkpoint | download | experts · attn · head | KLD from BF16 |
+| --- | ---: | --- | ---: |
+| EXL3 2.55 bpw · d67aa25 | **191 GiB** | EXL3 · INT8 · INT8 | **0.0086¹** |
+
+Experts EXL3 (mcg codebook) 2/2/3, 2/2/4 or 3/3/3 bits a layer (gate/up/down) · attn: INT8 group-32 copies ·
+head: INT8 copy · `[model] int8 = false`: both bf16 · vision tower bf16 · the rest as stored.
+
+¹ Mia's AI Lab's measurement of the EXL3 experts. The INT8 copies add 0.0012 (mean; max 0.009, top-1 28 of 28)
+against the same model with bf16 attention and head, measured once on the reference forward (2026-12-03).
 
 - [`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw) at
   `d67aa25`, Mia's AI Lab's quantization of
@@ -143,13 +144,11 @@ the writing time.
 - Writing (an answer to its end on the 131K-token context): 51.0 tok/s alone, 94.7 tok/s in total with 4 at once.
 - Coding (the bench's coding task on the same context; accepted = drafts the model kept):
 
-```
-┌────────────────────────────────────────────┬───────────┬──────────┬───────────┬──────────┐
-│ decode, tok/s                              │ 1 at once │ accepted │ 4 at once │ accepted │
-├────────────────────────────────────────────┼───────────┼──────────┼───────────┼──────────┤
-│ coding                                     │      68.7 │      70% │     140.1 │      72% │
-└────────────────────────────────────────────┴───────────┴──────────┴───────────┴──────────┘
-```
+**Decode, tok/s** (the bench's coding task · 131K-token context · effort high · T 1.0, top_p 1 · seed 1)
+
+| | 1 at once | accepted | 4 at once | accepted |
+| --- | ---: | ---: | ---: | ---: |
+| coding | **68.7** | 70% | **140.1** | 72% |
 
 Prefill (cold prompts, read one at a time):
 
@@ -255,19 +254,18 @@ If a rank stops, both go down and the start says where the logs are. Logs of ear
 - After the warm-up the pool takes what is left on the node with less of it, less `memory_free_gib` (6 here), at
   most `kv_pool_gib`. One request is at most 1,048,576 tokens (the model's limit); the pool is shared by the 4 slots.
 
-```
-┌───────────────────────────────────────┬───────────┬────────────────────────┬─────────────┐
-│ kv_dtype (pool 10.6 GiB a node)       │   a token │     tokens in the pool │   KL vs fp8 │
-├───────────────────────────────────────┼───────────┼────────────────────────┼─────────────┤
-│ "fp8" (default, vLLM's FP8 E4M3)      │     9 KiB │                  ~1.2M │        base │
-│ "int4" (Hadamard INT4)                │   5.5 KiB │                  ~2.0M │      0.018¹ │
-└───────────────────────────────────────┴───────────┴────────────────────────┴─────────────┘
-  a token: on each node, the drafter's full layer (FP8, 1 KiB) included · memory_free_gib 6
-  ¹ mean KL of the final logits, INT4 KV against FP8 KV (the same model, the reference
-    forward, 2026-12-04): three prompts 0.0041 · 0.0254 · 0.0168, top-1 0.96 · 0.96 · 0.92;
-    greedy tokens identical. Hadamard INT4: each KV head's K and V rotated by a 128-point
-    Hadamard, 4-bit codes in groups of 32 with an fp16 scale.
-```
+**K/V cache by kv_dtype** (pool 10.6 GiB a node · memory_free_gib 6)
+
+| kv_dtype | a token | tokens in the pool | KL from fp8 |
+| --- | ---: | ---: | ---: |
+| "fp8" (default, vLLM's FP8 E4M3) | 9 KiB | **~1.2M** | base |
+| "int4" (Hadamard INT4) | 5.5 KiB | **~2.0M** | 0.018¹ |
+
+A token: on each node, the drafter's full layer (FP8, 1 KiB) included.
+
+¹ Mean KL of the final logits, INT4 KV against FP8 KV (the same model, the reference forward, 2026-12-04): three
+prompts 0.0041 · 0.0254 · 0.0168, top-1 0.96 · 0.96 · 0.92; greedy tokens identical. Hadamard INT4: each KV head's K
+and V rotated by a 128-point Hadamard, 4-bit codes in groups of 32 with an fp16 scale.
 
 - A request is placed when the pool holds its prompt plus `min(max_tokens, output_reserve)` (32,768) beside the
   running requests' reservations; otherwise it waits. A longer reply takes more as it goes and ends with
