@@ -602,6 +602,52 @@ void exl3_rotate8(const Exl3Lin& w, int kind, const float* x, int M, int ldx, ui
   rotate8(w, kind, x, M, ldx, xq, sz, s);
 }
 
+// the 8-bit kinds with the operand given (exl3_dense.h "rows layout")
+namespace {
+void rows_check(const Exl3Lin& w, int kind, const void* xq, long ldq, const void* sz, long ldsz, const char* what) {
+  check(w);
+  if (kind != kExl3Prefill8 && kind != kExl3PrefillF8) qlog::fail("exl3", "%s: kind %d", what, kind);
+  if (ldq < w.in || ldq % 16 || ldsz < w.in / 16 || ldsz % 8 || reinterpret_cast<uintptr_t>(xq) % 16 ||
+      reinterpret_cast<uintptr_t>(sz) % 8)
+    qlog::fail("exl3", "%s: rows ldq %ld, ldsz %ld (in %d: xq / ldq 16-byte, sz / ldsz 8-byte aligned)", what, ldq, ldsz,
+               w.in);
+}
+template <int OUT>
+void linear_q8(const Exl3Lin& w, int kind, const uint8_t* xq, long ldq, const float* sz, long ldsz, int M, void* y,
+               int ldy, cudaStream_t s) {
+  rows_check(w, kind, xq, ldq, sz, ldsz, "linear_q8");
+  if (M <= 0) return;
+  ldy = out_ld(w, ldy);
+  const auto* z = reinterpret_cast<const float2*>(sz);
+  if (kind == kExl3Prefill8) q8::run_ready_bits<Q8I>(w, xq, ldq, z, ldsz, M, y, ldy, OUT, s);
+  else q8::run_ready_bits<Q8F>(w, xq, ldq, z, ldsz, M, y, ldy, OUT, s);
+}
+}  // namespace
+void exl3_linear_q8(const Exl3Lin& w, int kind, const uint8_t* xq, long ldq, const float* sz, long ldsz, int M, bf16* y,
+                    cudaStream_t s, int ldy) {
+  linear_q8<kBF16>(w, kind, xq, ldq, sz, ldsz, M, y, ldy, s);
+}
+void exl3_linear_q8(const Exl3Lin& w, int kind, const uint8_t* xq, long ldq, const float* sz, long ldsz, int M, float* y,
+                    cudaStream_t s, int ldy) {
+  linear_q8<kF32>(w, kind, xq, ldq, sz, ldsz, M, y, ldy, s);
+}
+void exl3_operand8(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, int k0, int nk, uint8_t* xq, long ldq,
+                   float* sz, long ldsz, cudaStream_t s, int pre) {
+  rows_check(w, kind, xq, ldq, sz, ldsz, "operand8");
+  if (k0 < 0 || nk <= 0 || k0 % 128 || nk % 128 || k0 + nk > w.in || (pre != kExl3PreNone && pre != kExl3PreRelu2))
+    qlog::fail("exl3", "operand8: columns [%d, +%d) of %d, pre %d", k0, nk, w.in, pre);
+  if (M <= 0) return;
+  auto* z = reinterpret_cast<float2*>(sz);
+  const bool i8 = kind == kExl3Prefill8;
+  if (pre == kExl3PreRelu2) {
+    if (i8) q8::operand<bf16, Q8I, kExl3PreRelu2>(w, x, M, ldx, k0, nk, xq, ldq, z, ldsz, s);
+    else q8::operand<bf16, Q8F, kExl3PreRelu2>(w, x, M, ldx, k0, nk, xq, ldq, z, ldsz, s);
+  } else {
+    if (i8) q8::operand<bf16, Q8I, kExl3PreNone>(w, x, M, ldx, k0, nk, xq, ldq, z, ldsz, s);
+    else q8::operand<bf16, Q8F, kExl3PreNone>(w, x, M, ldx, k0, nk, xq, ldq, z, ldsz, s);
+  }
+}
+
 void exl3_reconstruct(const Exl3Lin& w, half* wp, cudaStream_t s, int how) {
   check(w);
   const int tiles = (w.in / 16) * (w.out / 16);
