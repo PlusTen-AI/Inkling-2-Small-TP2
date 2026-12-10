@@ -1,7 +1,7 @@
 // Test binding for the EXL3 dense linear library (kernels/exl3/exl3_dense.h; kernels: tests/bind/exl3d_k.cu), for
 // engine/tests/test_exl3d.py and lib_check.py (family exl3d): the calls by kind and output mode, the pair / epilogue
-// entries, W' and xh, the 8-bit kinds' operand, the switches, and the call into an allocated-before workspace (graph
-// capture for timing). HY4's kernels (test_exl3d.py --prep stages them; their TU defines exl3d_hy4::*) are reached
+// entries, W' and xh, the 8-bit kinds' operand (the workspace's layout and the rows layout) and their GEMM over given
+// operand rows, the switches, and the call into an allocated-before workspace (graph capture for timing). HY4's kernels (test_exl3d.py --prep stages them; their TU defines exl3d_hy4::*) are reached
 // through weak symbols: absent in builds without that TU (hy4_has() false).
 #include <c10/cuda/CUDAStream.h>
 #include <torch/extension.h>
@@ -169,6 +169,34 @@ std::vector<torch::Tensor> rotate8(torch::Tensor tr, torch::Tensor suh, torch::T
   return {xq, sz};
 }
 #endif
+#ifdef PLUS_EXL3_Q8_READY  // the 8-bit kinds with the operand given (a base library may not have them)
+// rows [M, in + in/16] uint8 (the rows layout: [in] operand bytes, then in/128 {s, zs}): exl3_operand8 of columns
+// [k0, k0 + nk) of x [M, in] written into `rows` (the other bytes untouched); pre 0 / 1 (relu² first)
+void operand8(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, int kind, int k0, int nk, int pre,
+              torch::Tensor rows) {
+  const auto w = lin(tr, suh, svh);
+  const int M = int(x.size(0));
+  const long ld = w.in + w.in / 16;
+  TORCH_CHECK(x.stride(1) == 1 && x.size(1) == w.in && x.scalar_type() == torch::kBFloat16, "x [M, in] bf16");
+  TORCH_CHECK(rows.is_contiguous() && rows.scalar_type() == torch::kUInt8 && rows.size(0) == M && rows.size(1) == ld,
+              "rows [M, in + in/16] uint8");
+  auto* q = rows.data_ptr<uint8_t>();
+  P::exl3_operand8(w, kind, reinterpret_cast<const bf16*>(x.data_ptr()) + k0, M, int(x.stride(0)), k0, nk, q, ld,
+                   reinterpret_cast<float*>(q + w.in), ld, cur(), pre);
+}
+// y [M, out] (bf16 or fp32, contiguous, allocated by the caller: graph capture) from operand rows
+void into_q8(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor rows, int kind, torch::Tensor y) {
+  const auto w = lin(tr, suh, svh);
+  const int M = int(rows.size(0));
+  const long ld = w.in + w.in / 16;
+  TORCH_CHECK(rows.is_contiguous() && rows.scalar_type() == torch::kUInt8 && rows.size(1) == ld, "rows [M, in + in/16]");
+  TORCH_CHECK(y.is_contiguous() && y.size(0) == M && y.size(1) == w.out, "y [M, out]");
+  const auto* q = rows.data_ptr<uint8_t>();
+  const auto* z = reinterpret_cast<const float*>(q + w.in);
+  if (y.scalar_type() == torch::kFloat32) P::exl3_linear_q8(w, kind, q, ld, z, ld, M, y.data_ptr<float>(), cur());
+  else P::exl3_linear_q8(w, kind, q, ld, z, ld, M, reinterpret_cast<bf16*>(y.data_ptr()), cur());
+}
+#endif
 torch::Tensor reconstruct(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, int how) {
   const auto w = lin(tr, suh, svh);
   auto wp = torch::empty({w.in, w.out}, tr.options().dtype(torch::kHalf));
@@ -234,6 +262,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef EXL3D_Q8
   m.def("rotate8", &rotate8);
   m.def("q8_slabs", &P::exl3_test_q8);
+#endif
+#ifdef PLUS_EXL3_Q8_READY
+  m.def("operand8", &operand8);
+  m.def("into_q8", &into_q8);
 #endif
   m.def("reconstruct", &reconstruct);
   m.def("hy4_has", &hy4_has);

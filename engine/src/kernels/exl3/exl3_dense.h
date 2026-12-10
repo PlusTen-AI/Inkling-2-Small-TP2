@@ -29,6 +29,9 @@
 //     decoded in registers, per output and block 4 mma.m16n8k32 from 0, the blocks folded in order in fp32
 //     (fmt_exl3.cuh "8-bit forms", policies Q8I / Q8F) — a row's bits depend only on the row and the shape (batch
 //     invariant), not the A16 bits. Without a workspace: the dec chain (as kExl3Prefill).
+//     The operand may come from x's producer instead (exl3_linear_q8 over rows that exl3_operand8 or a model kernel
+//     wrote: the same bytes and scales, so the same y; no operand pass in the call — e.g. a TP rank that makes a row
+//     writes the next linear's operand and that is what travels, 17/32 of the bf16 row).
 //
 // Kernel ladder (docs/ladder.md) — Family: format linear  Format: EXL3 mul1, K 4–8, A16  Regimes: decode ≤16 | mid
 // 17–128 | prefill >128 (long ctx: n/a)
@@ -45,7 +48,7 @@
 //     the wait with L2 bulk prefetches k rows ahead (DRAM never waits on registers or the rotation) (p1313_dk.cuh);
 //   - 8-bit prefill kinds (q8_pf.cuh): P1314's CTA and warp shapes with mma.m16n8k32 s8 / e4m3 (2× the f16 rate on
 //     GB10), k chunks of one 128-block, the next k32 step's tiles decoded under the current MMAs, the quantization in
-//     row slabs under the GEMM;
+//     row slabs under the GEMM; operand given (exl3_linear_q8): the GEMM alone, one launch;
 //   - prefill: 64 × 128 / 128 × 128 tiles, 3-stage cp.async rings, rotation in row slabs under the GEMM (P1304 /
 //     P1308); P1314 (off by default) P1304's chain in 128 × 128 CTAs of 128-row warps, 4 stages, cost-chosen slabs;
 //   - PDL entry (Exl3Model::pdl: the weights requested before griddepcontrol.wait, x read / y written after it);
@@ -170,5 +173,25 @@ void exl3_test_dk(int pfa, int rot);
 void exl3_rotate8(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s);
 void exl3_rotate8(const Exl3Lin& w, int kind, const float* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s);
 void exl3_test_q8(int slabs);
+
+// ---- the 8-bit kinds with the operand given (nothing calls these unless a model does: no engine by default) --------
+#define PLUS_EXL3_Q8_READY 1  // (tests/bind: a base library without these entries)
+// Rows layout: row m's [in] operand bytes (int8 / e4m3, q8_slot order) at xq + m·ldq, its in/128 blocks' {s, zs} (fp32
+// pairs in block order; zs 0 for fp8) at sz + m·ldsz — ldq, ldsz in bytes; xq and ldq 16-byte aligned, sz and ldsz
+// 8-byte (e.g. one buffer of rows [in + in/16]: sz = xq + in, ldsz = ldq).
+// exl3_linear_q8: y = the kind's result from those rows — bitwise exl3_linear(w, kind, x, …) (with a workspace) when
+// the rows are x's operand (exl3_rotate8's bytes and scales). No workspace, no operand pass: one GEMM launch.
+void exl3_linear_q8(const Exl3Lin& w, int kind, const uint8_t* xq, long ldq, const float* sz, long ldsz, int M, bf16* y,
+                    cudaStream_t s, int ldy = 0);
+void exl3_linear_q8(const Exl3Lin& w, int kind, const uint8_t* xq, long ldq, const float* sz, long ldsz, int M, float* y,
+                    cudaStream_t s, int ldy = 0);
+// exl3_operand8: those rows from x, for columns [k0, k0 + nk) of w's input (multiples of 128): x [M][nk] (ldx; its
+// column 0 is input column k0) → row m's bytes k0 … k0 + nk and blocks k0/128 … — a producer holding a column slice
+// of the input (a TP rank's part of an activation) writes its part, every other byte of the rows untouched. pre: an
+// elementwise op on x first (kExl3PreRelu2: bf16(relu(x)²), one rounding — the activation between two linears, not
+// stored). The bytes and scales are exl3_rotate8's of the (pre-processed) x.
+enum Exl3Pre : int { kExl3PreNone = 0, kExl3PreRelu2 = 1 };
+void exl3_operand8(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, int k0, int nk, uint8_t* xq, long ldq,
+                   float* sz, long ldsz, cudaStream_t s, int pre = kExl3PreNone);
 
 }  // namespace PLUS_NS

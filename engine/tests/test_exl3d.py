@@ -24,7 +24,8 @@ Per shape (default: one TP4 rank of Ergo — wqkv, wo, shared up / down at K 6 a
   --q8 (node, no HY4 staging): the 8-bit prefill kinds (kExl3Prefill8 int8, kExl3PrefillF8 fp8; q8_pf.cuh) at Ergo's
      TP4 shapes, Ergo's switches (P1300–P1314 on) for the A16 side — operand == the rule bitwise, y vs fp64 of the
      8-bit formula, rel rms vs A16, batch invariance and output modes bitwise, µs at M 4096 / 2048 vs the 8-bit FLOP
-     floor (q8_main)"""
+     floor; the operand given (exl3_operand8 rows == rotate8's bytes and scales, whole and by column quarters, relu²
+     in front; exl3_linear_q8 on them == the call on x, bitwise; µs without the operand pass) (q8_main)"""
 import argparse
 import os
 import re
@@ -263,6 +264,30 @@ def bench(mats, x, kind, M, out, reps=5):
     return statistics.median(ts)
 
 
+def bench_ready(mat, rows, kind, M, out, reps=5):
+    """bench()'s µs a call for exl3_linear_q8 over given operand rows (bf16 out)"""
+    y = torch.empty(M, out, dtype=torch.bfloat16, device=dev)
+    X.into_q8(*mat, rows, kind, y)
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        for _ in range(3):
+            X.into_q8(*mat, rows, kind, y)
+    g.replay()
+    torch.cuda.synchronize()
+    ts = []
+    for _ in range(reps):
+        e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        e0.record()
+        g.replay()
+        e1.record()
+        e1.synchronize()
+        ts.append(e0.elapsed_time(e1) * 1000 / 3)
+    del g
+    return statistics.median(ts)
+
+
 def floor_us(k, n, bits, kind, M):
     by = k * n * bits // 8 + 2 * (k + n) + M * k * 2 + M * n * 2 + (2 * M * k * 2 if kind == PF else 0)
     return max(by / 237.6e3, 2.0 * M * k * n / 90e6 if kind == PF else 0)
@@ -395,9 +420,14 @@ def q8_main():
       bitwise: a row alone, rows [1000, 1200), 2 × 2048, three ragged ranges (P4500 lanes) and forced slab counts 1 / 8
         == M 4096; bf16 == bf16(fp32), acc == y0 + fp32, an output row stride, x fp32 == x bf16 (M 300);
       µs a call (graph, bf16 out) at M 4096 / 2048: A16 (Ergo's path) · int8 · fp8 · int8 one slab · int8 operand alone,
-        vs the 8-bit FLOP floor 2·M·in·out / 206e12; Ergo's 64-layer sums."""
+        vs the 8-bit FLOP floor 2·M·in·out / 206e12; Ergo's 64-layer sums;
+      operand given (the rows layout [M][in + in/16]: a producer wrote it): operand8's rows == rotate8's xq / sz — the
+        whole input, four column quarters written one by one into poisoned rows, and with relu² in front == the rows of
+        bf16(relu(x)²); linear_q8 on the rows == linear on x bitwise (M 4096 fp32, M 300 bf16, three row ranges); µs of
+        that call (no operand pass) beside the call on x at M 4096 / 1024."""
     X.set_model([True] * 15)  # Ergo's switches: the A16 prefill paths it runs (P1308 dense, P1314 the rest)
     I8, F8 = 2, 3
+    HAS_READY = hasattr(X, "operand8")  # exl3_operand8 / exl3_linear_q8 (the operand given)
     FORMS = (("int8", I8), ("fp8", F8))
     KI, KB = 0.00676727294921875, -10.3828125  # mul1: v = fp16((1024 + s) · k_inv + k_bias) (fp16 0x1eee, 0xc931)
     QA = float(torch.tensor(0.027069091796875, dtype=torch.float32))  # kQ8A, kQ8B as the kernel's fp32
@@ -486,6 +516,34 @@ def q8_main():
                   f"rms {rr:.2e} {check(mx < 1e-4, f'{tag} {form} error')} · rel rms vs A16 {r16:.4f} · row / 200 rows / "
                   f"2×2048 / 3 ranges / slabs 1, 8 == 4096 {check(all(inv), f'{tag} {form} invariance')} · bf16 / acc / "
                   f"ldy / x fp32 {check(all(modes), f'{tag} {form} modes')}")
+            if HAS_READY:  # the operand given: rows [M][k + k/16] == rotate8's, the GEMM on them == the call on x
+                def rows_of(xx, pre=0, quarters=False):
+                    r = torch.full((xx.shape[0], k + k // 16), 0xA5, dtype=torch.uint8, device=dev)
+                    for k0, nk in (((i * k // 4, k // 4) for i in (2, 0, 3, 1)) if quarters else ((0, k),)):
+                        X.operand8(*W, xx, kind, k0, nk, pre, r)
+                    return r
+
+                def rows_ref(xx):  # rotate8's xq [M, k] and sz [k/128, M, 2] as rows
+                    q8_, sz_ = X.rotate8(*W, xx, kind)
+                    return torch.cat([q8_, sz_.permute(1, 0, 2).contiguous().view(torch.uint8).view(xx.shape[0], -1)], 1)
+
+                R = rows_of(x)
+                RR = rows_ref(x)
+                relu2 = (lambda t: t * t)(x.float().clamp(min=0)).bfloat16()
+                opn = [same(R, RR), same(rows_of(x, quarters=True), RR), same(rows_of(x, pre=1), rows_ref(relu2)),
+                       same(rows_of(x[:1300], pre=1, quarters=True), rows_ref(relu2[:1300]))]
+
+                def ready(rr, dt=torch.float32):
+                    yy = torch.full((rr.shape[0], n), -1e30, dtype=dt, device=dev)
+                    X.into_q8(*W, rr, kind, yy)
+                    return yy
+
+                gem = [same(ready(R), Y), same(ready(R[:300].contiguous(), torch.bfloat16), y32.bfloat16()),
+                       same(torch.cat([ready(R[r0:r1].contiguous()) for r0, r1 in ((0, 1024), (1024, 2048), (2048, 4096))]), Y)]
+                print(f"[q8] {tag} {form}: operand given — rows == rotate8 (whole / column quarters / relu² first / relu² "
+                      f"quarters M 1300) {check(all(opn), f'{tag} {form} operand8')} · linear_q8 == linear on x (M 4096 / "
+                      f"M 300 bf16 / 3 row ranges) {check(all(gem), f'{tag} {form} linear_q8')}")
+                del R, RR, relu2
             del Y, y, d, ref, yp, xq, sz, xn, q
         del WQ, wp, y16
         if not a.no_time:
@@ -506,6 +564,17 @@ def q8_main():
                 e1.record()
                 e1.synchronize()
                 T[(name, bits, "quant", M)] = e0.elapsed_time(e1) * 100
+                if HAS_READY:  # the same GEMM over given operand rows (no operand pass, one launch)
+                    for Mr in ((M, 1024) if M == 4096 else ()):
+                        rws = torch.empty(Mr, k + k // 16, dtype=torch.uint8, device=dev)
+                        X.operand8(*W, x[:Mr], I8, 0, k, 0, rws)
+                        T[(name, bits, "ready", Mr)] = bench_ready(W, rws, I8, Mr, n)
+                        if Mr != M:
+                            T[(name, bits, "int8", Mr)] = bench([W], x, I8, Mr, n)
+                        print(f"[q8] {tag} M {Mr} µs: int8 on x {T[(name, bits, 'int8', Mr)]:.1f} · on given operand rows "
+                              f"{T[(name, bits, 'ready', Mr)]:.1f} "
+                              f"(−{T[(name, bits, 'int8', Mr)] - T[(name, bits, 'ready', Mr)]:.1f})")
+                        del rws
                 fl = 2.0 * M * k * n / 206e6
                 g = lambda v: T[(name, bits, v, M)]  # noqa: E731
                 print(f"[q8] {tag} M {M} µs: A16 {g('a16'):.1f} · int8 {g('int8'):.1f} (×{g('a16') / g('int8'):.2f}) · "

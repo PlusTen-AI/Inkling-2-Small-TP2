@@ -5,6 +5,11 @@
 //     block → Q::scale (inv, s), the lane's 4 values → Q::pack4 (each byte a function of its value alone, so packing
 //     in k order and moving the bytes to q8_slot order gives the policy's bytes), stored in q8_slot order:
 //     ws = xq [M][in] bytes, then sz [in/128][M] {s, zs} (zs = s · Σq for int8, 0 for fp8);
+//     the operand may also be given (exl3_linear_q8: run_ready over rows a producer wrote — row m's bytes at
+//     xq + m·ldq, its blocks' {s, zs} at sz + m·ldsz; exl3_operand8 writes that layout for a column range of the
+//     input, an elementwise op in front if asked: rot_rows_kernel, rot_kernel's operations): the same bytes and
+//     scales, so the same y — only where they are kept (the kernel's third template argument: QArgs the workspace,
+//     QRows the rows; the workspace instantiations are the kernels of before) and that no operand pass runs;
 //   GEMM (kernel): per output and 128-block the block's 4 mma.m16n8k32 from 0 (A = xq by ldmatrix, B = Q::frag of the
 //     trellis tiles: n8 block 0 {T0.c0, T1.c0}, block 1 {T0.c1, T1.c1}), F = Q::blk(F, s, acc) from +0 over the
 //     blocks in order; int8 Z = Σ zs from +0 in block order; y = Q::out(F, Z); then the output transform
@@ -62,6 +67,20 @@ struct QArgs {
   int pdl;                  // slab mode: launched as a programmatic dependent of its quantization
   long long ks, bs;         // words between k tiles / between 128-column blocks (layout)
 };
+// the operand as rows given (exl3_dense.h "rows layout"): row m's [in] bytes at xq + m·ldq, its blocks' {s, zs} at
+// sz + m·szr + c (ldsz unused) — the kernel's argument type picks the addresses, nothing else differs
+struct QRows : QArgs {
+  long long ldq;            // bytes between operand rows
+  long long szr;            // float2 between the rows' scale blocks
+};
+__device__ __forceinline__ const unsigned char* q_row(const QArgs& a, int row) { return a.xq + size_t(row) * a.in; }
+__device__ __forceinline__ const float2* q_sz(const QArgs& a, int c, int row) { return a.sz + size_t(c) * a.ldsz + row; }
+__device__ __forceinline__ const unsigned char* q_row(const QRows& a, int row) {
+  return a.xq + size_t(row) * size_t(a.ldq);
+}
+__device__ __forceinline__ const float2* q_sz(const QRows& a, int c, int row) {
+  return a.sz + size_t(row) * size_t(a.szr) + c;
+}
 
 __device__ __forceinline__ void cp8(void* dst, const void* src) {
   const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));
@@ -76,8 +95,8 @@ __device__ __forceinline__ void mma8_m(int (&d)[4], const uint32_t (&a)[4], cons
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(kMagicI));
 }
 
-template <int K, class Q>
-__global__ void __launch_bounds__(NTH, 1) kernel(QArgs a) {
+template <int K, class Q, class A = QArgs>
+__global__ void __launch_bounds__(NTH, 1) kernel(A a) {
   if (a.pdl) pdl_wait(), pdl_launch();  // this slab's operand is complete; the next slab's quantization may start
   using C = Lay<K>;
   using Acc = typename Q::Acc;
@@ -96,7 +115,7 @@ __global__ void __launch_bounds__(NTH, 1) kernel(QArgs a) {
 #pragma unroll
     for (int j = 0; j < BM * 8 / NTH; ++j) {
       const int idx = tid + j * NTH, r = idx >> 3, ch = idx & 7, row = min(m0 + r, a.M - 1);
-      cp16(st + aoff(r, ch), a.xq + size_t(row) * a.in + c * BK + ch * 16);
+      cp16(st + aoff(r, ch), q_row(a, row) + c * BK + ch * 16);
     }
     unsigned char* sb = st + C::A_ST;
 #pragma unroll
@@ -107,7 +126,7 @@ __global__ void __launch_bounds__(NTH, 1) kernel(QArgs a) {
         cp16(sb + (kk * 8 * TW + p * 4) * 4, tb + size_t(c * KT + kk) * size_t(a.ks) + p * 4);
       }
     }
-    if (tid < BM) cp8(st + C::A_ST + C::B_ST + tid * 8, a.sz + size_t(c) * a.ldsz + min(m0 + tid, a.M - 1));
+    if (tid < BM) cp8(st + C::A_ST + C::B_ST + tid * 8, q_sz(a, c, min(m0 + tid, a.M - 1)));
   };
 
   float F[MI][2][4];
@@ -246,10 +265,52 @@ __global__ void __launch_bounds__(128) rot_kernel(const XT* x, int ldx, const ha
   if (blockIdx.x == 0 && blockIdx.y == 0) pdl_wait();
 }
 
+// rot_kernel for the rows layout (exl3_operand8): the operand of rows [0, gridDim.y) over `in` columns (x, suh, xq, sz
+// at the first of them) — row m's bytes at xq + m·ldq, block c's {s, zs} at sz + m·szr + c — by rot_kernel's
+// operations in its order (test_exl3d --q8: the rows == rotate8's, bitwise). A plain launch: x may be the previous
+// kernel's output. PRE (exl3_operand8's `pre`): kExl3PreRelu2 — x_in = bf16(relu(x)²) first (r = x > 0 ? x : 0,
+// fl(r · r), one rounding to bf16: the stored activation's value, not stored).
+template <class XT, class Q, int PRE>
+__global__ void __launch_bounds__(128) rot_rows_kernel(const XT* x, int ldx, const half* suh, unsigned char* xq,
+                                                       float2* sz, int in, long long ldq, long long szr) {
+  const int blk = blockIdx.x * 4 + (threadIdx.x >> 5), row = blockIdx.y, lane = threadIdx.x & 31;
+  if (blk * 128 >= in) return;
+  float v[4], su[4];
+  load4(x + size_t(row) * ldx + blk * 128 + 4 * lane, v);
+  if constexpr (PRE == kExl3PreRelu2) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float r = v[j] > 0.f ? v[j] : 0.f;
+      v[j] = __bfloat162float(__float2bfloat16_rn(__fmul_rn(r, r)));
+    }
+  }
+  load4(suh + blk * 128 + 4 * lane, su);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], su[j]);
+  fwht128(v, lane);
+#pragma unroll
+  for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], kHad);
+  const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+  const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(m)));
+  float inv, s;
+  Q::scale(amax, inv, s);
+  int sum = 0;
+  const uint32_t b = Q::pack4(v, inv, sum);
+  const int t = lane & 3, src = (lane & ~3) | (t >> 1);
+  const uint32_t wa = __shfl_sync(0xffffffffu, b, src), wb = __shfl_sync(0xffffffffu, b, src + 2);
+  *reinterpret_cast<uint32_t*>(xq + size_t(row) * size_t(ldq) + blk * 128 + 4 * lane) =
+      __byte_perm(wa, wb, (t & 1) ? 0x7632 : 0x5410);
+  float zs = 0.f;
+  if constexpr (Q::kZ) zs = __fmul_rn(s, float(__reduce_add_sync(0xffffffffu, sum)));
+  if (lane == 0) sz[size_t(row) * size_t(szr) + blk] = make_float2(s, zs);
+}
+
 template <int K>
 void init_k() {
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8I>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8F>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8I, QRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8F, QRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
 }
 void init() {
   static std::once_flag once;
@@ -333,6 +394,44 @@ void run_bits(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, i
   else if (w.bits == 6) run<6, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
   else if (w.bits == 7) run<7, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
   else run<8, XT, Q>(w, x, M, ldx, y, ldy, mode, st, ws);
+}
+
+
+// exl3_operand8: the operand of columns [k0, k0 + nk) of rows [0, M) in the rows layout (row m's bytes at
+// xq + m·ldq + k0 …, its blocks' {s, zs} at sz + m·ldsz + 8·(k0 / 128) …; ldq, ldsz in bytes) from x [M][nk]
+template <class XT, class Q, int PRE>
+void operand(const Exl3Lin& w, const XT* x, int M, int ldx, int k0, int nk, unsigned char* xq, long long ldq, float2* sz,
+             long long ldsz, cudaStream_t st) {
+  rot_rows_kernel<XT, Q, PRE><<<dim3(cdiv(nk / 128, 4), M), 128, 0, st>>>(x, ldx, w.suh + k0, xq + k0, sz + k0 / 128,
+                                                                         nk, ldq, ldsz / 8);
+  CUDA_CHECK(cudaGetLastError());
+}
+// exl3_linear_q8: the GEMM over operand rows given (the rows layout: ldq, ldsz in bytes) — one launch, no operand pass,
+// no workspace; the kernel's sums are run()'s, so y is run()'s when the rows hold what its operand pass writes
+template <int K, class Q>
+void run_ready(const Exl3Lin& w, const unsigned char* xq, long long ldq, const float2* sz, long long ldsz, int M, void* y,
+               int ldy, int mode, cudaStream_t st) {
+  init();
+  QRows a{};
+  static_cast<QArgs&>(a) =
+      QArgs{xq, sz, reinterpret_cast<const uint32_t*>(w.trellis), w.svh, y, M, w.in, w.out, 0, ldy, mode, 0, 0, 0};
+  a.ldq = ldq, a.szr = ldsz / 8;
+  strides(w, a.ks, a.bs);
+  cudaLaunchConfig_t cfg = {};
+  cfg.gridDim = dim3((w.out / 128) * cdiv(M, BM));
+  cfg.blockDim = dim3(NTH);
+  cfg.dynamicSmemBytes = Lay<K>::SMEM;
+  cfg.stream = st;
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, Q, QRows>, a));
+}
+template <class Q>
+void run_ready_bits(const Exl3Lin& w, const unsigned char* xq, long long ldq, const float2* sz, long long ldsz, int M,
+                    void* y, int ldy, int mode, cudaStream_t st) {
+  if (w.bits == 4) run_ready<4, Q>(w, xq, ldq, sz, ldsz, M, y, ldy, mode, st);
+  else if (w.bits == 5) run_ready<5, Q>(w, xq, ldq, sz, ldsz, M, y, ldy, mode, st);
+  else if (w.bits == 6) run_ready<6, Q>(w, xq, ldq, sz, ldsz, M, y, ldy, mode, st);
+  else if (w.bits == 7) run_ready<7, Q>(w, xq, ldq, sz, ldsz, M, y, ldy, mode, st);
+  else run_ready<8, Q>(w, xq, ldq, sz, ldsz, M, y, ldy, mode, st);
 }
 
 }  // namespace q8
