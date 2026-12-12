@@ -29,6 +29,7 @@
 #include "core/weights.h"
 #include "kernels/linear/linear.h"
 #include "kernels/moe/moe.h"
+#include "kernels/lp/lp.h"
 #include "kernels/sample/sample.h"
 #include "model/dspark.h"
 
@@ -96,6 +97,9 @@ class Engine {
   size_t kv_sole(int slot) const { return cache_->sole(slot); }
   size_t kv_shared(long q) const { return cache_->share_maps(q); }
   size_t kv_copies(long q) const { return cache_->share_copies(q); }
+  // the optional iface call prompt_lp (docs/iface.md §1.2; model/lp.cc on kernels/lp): the log-probabilities of the
+  // last step's rows row0 … under the head, as the step's head op runs it
+  LpOut prompt_lp(int row0, const std::vector<int>& targets, int top);
   std::vector<double> mem_free();  // MemAvailable GiB of every rank (a collective)
 
   // Gate taps (engine/tests/gate.py): rows (step-local) whose per-layer stages are kept, device bf16 / fp32 copies
@@ -129,6 +133,7 @@ class Engine {
   std::unique_ptr<Comm> comm_;
   std::unique_ptr<PComm> pc_;
   cudaStream_t s_ = nullptr;
+  std::unique_ptr<Lp> lp_;       // prompt_lp's pass (made at its first call)
   std::unique_ptr<KvPool> pool_;
   std::unique_ptr<Caches> cache_;
   int k_kvf_ = -1, k_kvl_ = -1, k_ckv_ = -1, k_ca_ = -1, k_cm_ = -1;  // cache kinds (model.cc)
