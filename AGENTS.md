@@ -150,7 +150,7 @@ Tell the person:
   `max_tokens` may write up to 131,072.
 - Thinking is on by default. `reasoning_effort` sets the model's effort level: `none` = 0.0 (the model has no other off
   switch); `minimal` / `low` = 0.2; `medium` = 0.7; `high` or not sent = 0.9; `xhigh` / `max` = 0.99. No thinking
-  budget by default (a request's `thinking_budget` sets one). The reasoning comes back as `reasoning_content`.
+  budget by default (a request's `thinking_budget` sets one). The reasoning comes back as `reasoning`.
 - Images: `image_url` parts (data URLs, or http(s) URLs of public addresses), up to 16,384 image tokens a picture
   (one per 40×40-pixel cell; no resize) and 262,144 a request. Video parts are refused (the model takes still images).
 - Up to 4 requests are served at once; more wait in line.

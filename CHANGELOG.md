@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.17 — 2026-12-13
+- common: the server sends the reasoning text under one key, reasoning, as vLLM does (reasoning_content is no longer sent beside it); off unless an engine turns them on: prompts read together (server.prefill_pack), a checkpoint saved inside a prefill step (server.checkpoint_inside), copy drafts in shared rounds (decode.copy_shared), P133 ar_fused2, FP8 GEMM epilogue operands staged in shared memory
+- image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.16 — 2026-12-12
 - common: a chat template's content format ("openai" / "string") is detected from the template as vLLM does: a message's text parts reach a template that reads parts as a list, joined by "\n" otherwise (this engine's prompts are unchanged)
 - image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
