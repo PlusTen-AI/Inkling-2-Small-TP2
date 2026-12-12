@@ -52,7 +52,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.1.12** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
+**Engine: Plus 1.1.13** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
 model. It serves [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)
 (`885d78b`) as quantized by Mia's AI Lab
 ([`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw),
