@@ -52,7 +52,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.1.16** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
+**Engine: Plus 1.1.17** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
 model. It serves [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)
 (`885d78b`) as quantized by Mia's AI Lab
 ([`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw),
@@ -322,7 +322,7 @@ composited on a grey checkerboard; no EXIF rotation. Up to 16,384 image tokens a
 number of pictures. Prefix reuse compares the pictures, not only their tokens. Video parts get a 400: the model takes
 still images.
 
-**Thinking.** On by default; the reasoning comes back as `reasoning_content` (and `reasoning`). Inkling-2's effort is a
+**Thinking.** On by default; the reasoning comes back as `reasoning`. Inkling-2's effort is a
 number from 0 to 0.99 written into the prompt (0.9 when none is named); the effort names map to it. The model has no
 separate off switch: `reasoning_effort: "none"`, `chat_template_kwargs: {"enable_thinking": false}` or `think: false`
 give effort 0.0.
@@ -358,7 +358,7 @@ Numbers are one list across the plus engines (common 1–999, formats 1000s, blo
 
 | Patches | What they do |
 | --- | --- |
-| 1, 76, 77, 79, 118–120, 131, 708 | Two-rail RDMA all-reduce and all-gathers, their launch order, staging and small-call plan, copy-engine staging (also after a graph capture) |
+| 1, 76, 77, 79, 118–120, 131, 133, 708, 709 | Two-rail RDMA all-reduce and all-gathers, their launch order, staging and small-call plan, copy-engine staging (also after a graph capture) |
 | 4, 13, 61, 98, 114–115, 165, 670–671, 772–773, 900 | Linears: prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, paired and grouped launches, kernel choices from the model's measured table |
 | 16, 19, 168, 230, 684 | Block verification, sparse logits, copy drafts, verify lengths by cost, a stopping rule on one sequence's drafts |
 | 125, 146 | The KV pool, prefix checkpoints |
@@ -368,7 +368,7 @@ Numbers are one list across the plus engines (common 1–999, formats 1000s, blo
 | 751, 3108–3110 | DSpark drafting: inputs as one pinned copy, PDL, context rows, drafts agreed across the ranks |
 | 4402 | The vision tower's rows in lanes |
 
-Off by default (measured, not faster here, or not lossless together with another): 19, 230, 708, 772, 773.
+Off by default (measured, not faster here, or not lossless together with another): 19, 133, 230, 708, 709, 772, 773.
 
 ## Layout
 
