@@ -52,7 +52,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.1.14** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
+**Engine: Plus 1.1.15** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
 model. It serves [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)
 (`885d78b`) as quantized by Mia's AI Lab
 ([`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw),
@@ -154,7 +154,7 @@ Prefill (cold prompts, read one at a time):
 
 - 131K tokens: 63.4 s to the first token (2,057 tok/s).
 - 999K tokens (the 1M needle check, 2026-12-04, engine 1.1.0, all three facts found): 1,176 s (849 tok/s).
-- Prompts are read one at a time in 8,192-row chunks; requests that are decoding run a round between chunks.
+- A prompt is read in 8,192-row chunks; prompts that arrive together take turns, one chunk each (the one served longest ago first); requests that are decoding run a round between chunks.
 - A conversation that continues at 130K tokens with 10,928 new ones (92 % of the prompt reused) gets its first token
   in 7.35 s.
 - Copy drafts (engine 1.0.0): a file rewritten with one edit (an 8 KB Python file in the prompt, one default changed)
