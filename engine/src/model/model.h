@@ -10,9 +10,10 @@
 // back (commit only moves the history). Output: fp32 logits [R, 200058] on both ranks (soft-capped at 30; each rank its
 // vocab half of the unembed, all-gathered).
 //
-// Step kind (iface §1.3, the binding's table): prefill-kind (PROMPT, LAST) runs the prefill kernels and the bf16 copies
-// of the INT8 linears; decode-kind (INJECT, DECODE, VERIFY) the decode / verify kernels and the INT8 copies — chosen by
-// kind, never by M (a row's bits never depend on its batch inside a kind).
+// Step kind (iface §1.3, the binding's table): prefill-kind (PROMPT, LAST) runs the prefill kernels, decode-kind
+// (INJECT, DECODE, VERIFY) the decode / verify kernels — chosen by kind, never by M (a row's bits never depend on its
+// batch inside a kind). The INT8 linears read their INT8 copy on every kind (prefill rows: the tiled INT8 GEMM, the same
+// per-row bits; no bf16 copy is kept); the int8 setting off: bf16 on every kind.
 #pragma once
 #include <memory>
 #include <string>
@@ -48,8 +49,8 @@ struct EngineCfg {
   int logit_rows = 64;   // rows that can get logits in one step (decode / verify)
   bool kv_pool = false;  // P125: the caches come from a pool sized by kv_pool_init (else ctx positions a slot)
   bool int8 = true;      // below the checkpoint (README "Weights"): INT8 g32 attention projections + unembed (false: bf16 everywhere)
-  int kv_dtype = 2;      // [model] kv_dtype (attn.h KvFmt): 2 int4 = full layers' rows Hadamard INT4, local rings FP8;
-                         // 1 fp8 = FP8 e4m3 unit scale both; 0 bf16 = bf16 both
+  int kv_dtype = 1;      // [model] kv_dtype (attn.h KvFmt): 1 fp8 (default) = FP8 e4m3 unit scale both; 2 int4 = full
+                         // layers' rows Hadamard INT4, local rings FP8; 0 bf16 = bf16 both
   int dsp_kv_fp8 = -1;   // tests only (bind/engine.cpp extra): the drafter's full-layer KV, 0 bf16 / 1 e4m3; -1 = e4m3 unless kv_dtype bf16
   bool draft = false;    // the DSpark drafter (<model_dir>/mtp.safetensors; iface cfg.draft)
   bool vision = true;    // the vision tower (model/vision.h) when the tensor table places model.visual.*

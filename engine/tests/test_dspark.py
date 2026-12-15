@@ -9,7 +9,7 @@ they come from).
      within that error); the official bf16 drafter's own greedy chain vs the engine's drafts (agreement, informative)
   2. batch invariance: each sequence drafted alone == its row in the 4-sequence call (drafts and all 7 steps' logits,
      bitwise); drawn drafts (T 1): the q rows kept for the accept == the logits they were drawn from
-  2b. P751 draft_graph + P3108 dsp_pdl + P3109 dsp_ctx_pin vs all three off: drafts, qp, the 7 steps' logits and
+  2b. P751 draft_graph + P3108 dsp_pdl vs both off: drafts, qp, the 7 steps' logits and
      (drawn) the q rows bitwise at c = 1 and c = 4, greedy and drawn, in a key's eager, capturing and replayed call;
      decode-kind context rows through ctx_dev captured in a graph (PDL) == eager (base) — the cache rows bitwise
   3. TP2 (both ranks in this process, the collectives by an in-process stand-in): drafts == world 1's (greedy; logits
@@ -19,7 +19,7 @@ they come from).
      bf16 rows rounded (V bitwise; K from fp32: within one e4m3 step), greedy drafts and the 7 steps' logits vs the bf16
      instance (max |Δz| on the common prefix, top tokens agreeing), batch invariance and P751/P3108 graph vs eager
      bitwise at c 4; its ms beside 4.'s
-  4. ms: one draft round at c = 1 and c = 4 (greedy: P751 / P3108 / P3109 off → on), contexts 8K (world 1 and both TP2 ranks on one GPU — the TP2 number is two
+  4. ms: one draft round at c = 1 and c = 4 (greedy: P751 / P3108 off → on), contexts 8K (world 1 and both TP2 ranks on one GPU — the TP2 number is two
      ranks' work + stand-in copies, not a TP2 time); the context write of an 8K prompt chunk; vs the byte floor
 --build: compile only."""
 import argparse
@@ -158,8 +158,8 @@ print(f"[dspark] batch invariance (alone == in 4, drafts + 7 steps' logits bitwi
       f"drawn: q rows == logits drawn from, qp in (0, 1] {'ok' if qok else 'FAIL'} (drafts {DT[0]}, qp "
       f"{[round(x, 3) for x in QP[0]]})", flush=True)
 
-# ---- 2b. P751 / P3108 / P3109: the graph round vs the eager round (all three off), bitwise ----------------------------
-PT = ["draft_graph", "dsp_pdl", "dsp_ctx_pin"]
+# ---- 2b. P751 / P3108: the graph round vs the eager round (both off), bitwise (P3109 dsp_ctx_pin retired 12-14) -------
+PT = ["draft_graph", "dsp_pdl"]
 
 
 def pset(on):
@@ -196,7 +196,7 @@ pset(True)
 LM.ctx_dev(G1, TC, list(range(P0, P0 + 32)), [3] * 32, True)
 cok = all(bits(LM.cache_row(G1, 0, l, 2, p), LM.cache_row(G1, 0, l, 3, p)) for l in range(5) for p in range(P0, P0 + 32))
 ok &= gok and cok
-print(f"[dspark] P751 + P3108 + P3109 vs off: {gn} draft calls (c 1 / 4, greedy / drawn; eager, capture, replay) drafts, "
+print(f"[dspark] P751 + P3108 vs off: {gn} draft calls (c 1 / 4, greedy / drawn; eager, capture, replay) drafts, "
       f"qp, logits, q rows bitwise {'ok' if gok else 'FAIL'} · ctx_dev 32 decode rows in a graph (PDL) == eager cache "
       f"rows {'ok' if cok else 'FAIL'}", flush=True)
 
@@ -289,7 +289,7 @@ if True:
           f"{kmis.float().mean().item() * 100:.3f}% differ, max {kstep} step · drafts vs bf16 KV: {agree8}/28 equal, "
           f"mean common prefix {pref8 / 4:.2f} of 7, top-1 of the 28 steps' logits {top1}/28 (steps after a different "
           f"draft see another token), max |z8 − z| on the common prefix {dz:.3f} · batch invariance "
-          f"{'ok' if inv8 else 'FAIL'} · P751/P3108/P3109 vs off (c 4, eager/capture/replay) {'ok' if g8 else 'FAIL'} "
+          f"{'ok' if inv8 else 'FAIL'} · P751/P3108 vs off (c 4, eager/capture/replay) {'ok' if g8 else 'FAIL'} "
           f"→ {'PASS' if f8_ok else 'FAIL'}", flush=True)
 
 # ---- 4. ms -----------------------------------------------------------------------------------------------------------
@@ -324,7 +324,7 @@ if not a.no_time:
         ms8 = LM.time_draft(G8, seq, 10, MAXPOS) if G8 is not None else float("nan")
         f1 = floor_bytes(1, B) / GB * 1e3
         f2 = floor_bytes(2, B) / GB * 1e3
-        line = f"[dspark] c={B} ctx 8K world 1: greedy {ms0:.2f} → {ms1:.2f} ms (P751/P3108/P3109 off → on) · FP8 full-layer KV {ms8:.2f} ms · drawn {mst:.2f} ms · floor {f1:.2f} ms " \
+        line = f"[dspark] c={B} ctx 8K world 1: greedy {ms0:.2f} → {ms1:.2f} ms (P751/P3108 off → on) · FP8 full-layer KV {ms8:.2f} ms · drawn {mst:.2f} ms · floor {f1:.2f} ms " \
                f"({ms1 / f1:.2f}×) · TP2 floor a rank {f2:.2f} ms"
         if not a.no_tp2 and not a.fp8_only:
             ms2 = LM.time_draft(G2, seq, 5, MAXPOS)

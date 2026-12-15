@@ -26,20 +26,15 @@ server calls `Media.items` in its media threads (app.py), off the event loop; `f
 before each prefill chunk."""
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
-import ipaddress
 import json
 import math
 import os
-import socket
 import struct
-import time
-import urllib.error
-import urllib.parse
-import urllib.request
 from dataclasses import dataclass
+
+import mediaurl  # (the common server's: server.fetch_urls and its guards)
 
 IMAGE_MARKER_ID = 200005    # <|content_image|>: the renderer's marker, kept (processing.py:43)
 IMAGE_PAD_ID = 200054       # <|unused_200054|>: one a cell, its row takes the tower's row (processing.py:46)
@@ -145,63 +140,10 @@ def bf16_cells(u8, grid, hw):
 
 
 # --------------------------------------------------------------------------------------------------------- fetch
-class _NoPrivateRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_url(newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-
-def _check_url(url: str):
-    """A fetch reaches only public addresses (no loopback, private, link-local, reserved)."""
-    u = urllib.parse.urlsplit(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise MediaError(f"image URL must be http(s) or data:, got {url[:80]!r}")
-    try:
-        addrs = {ai[4][0] for ai in socket.getaddrinfo(u.hostname, u.port or 443, proto=socket.IPPROTO_TCP)}
-    except OSError as e:
-        raise MediaError(f"fetching {url[:80]!r}: {e}") from None
-    if any(not ipaddress.ip_address(a.split("%")[0]).is_global for a in addrs):
-        raise MediaError(f"fetching {url[:80]!r}: the host is not a public address")
-
-
 def fetch(url: str, cap: int = IMAGE_BYTES, timeout: float = FETCH_TIMEOUT) -> bytes:
-    """data: (base64 or percent-encoded) or http(s) with a deadline (connect to last byte) and a size cap."""
-    if url[:5].lower() == "data:":
-        head, sep, payload = url[5:].partition(",")
-        if not sep:
-            raise MediaError("malformed data: URL")
-        if head.lower().endswith(";base64"):
-            if len(payload) // 4 * 3 > cap + 3:
-                raise MediaError(f"image is larger than {cap} bytes")
-            try:
-                data = base64.b64decode(payload)
-            except ValueError as e:
-                raise MediaError(f"data: URL: {e}") from None
-        else:
-            data = urllib.parse.unquote_to_bytes(payload)
-        if len(data) > cap:
-            raise MediaError(f"image is larger than {cap} bytes")
-        return data
-    _check_url(url)
-    opener = urllib.request.build_opener(_NoPrivateRedirects)
-    deadline, buf = time.monotonic() + timeout, bytearray()
-    try:
-        with opener.open(urllib.request.Request(url, headers={"User-Agent": "ink2-plus"}), timeout=timeout) as r:
-            if int(r.headers.get("Content-Length") or 0) > cap:
-                raise MediaError(f"image is larger than {cap} bytes")
-            while chunk := r.read(1 << 20):
-                buf += chunk
-                if len(buf) > cap:
-                    raise MediaError(f"image is larger than {cap} bytes")
-                if time.monotonic() > deadline:
-                    raise MediaError(f"fetching {url[:80]!r}: over {timeout:g} s")
-    except MediaError:
-        raise
-    except urllib.error.HTTPError as e:
-        raise MediaError(f"fetching {url[:80]!r}: HTTP {e.code}") from None
-    except Exception as e:
-        raise MediaError(f"fetching {url[:80]!r}: {e}") from None
-    return bytes(buf)
+    """data: (base64 or percent-encoded) or http(s) — the common fetch (server/mediaurl.py: server.fetch_urls, public
+    addresses only, redirects checked, a deadline from connect to last byte) with this size cap."""
+    return mediaurl.get(url, cap, timeout, "image", "ink2-plus", MediaError)
 
 
 # ----------------------------------------------------------------------------------------------------------- API

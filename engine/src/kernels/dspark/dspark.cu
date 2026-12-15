@@ -6,6 +6,7 @@
 #include <cfloat>
 #include <climits>
 #include <cmath>
+#include <cstdint>
 
 #include "core/log.h"
 #include "kernels/dspark/dspark.h"
@@ -109,15 +110,6 @@ __global__ void __launch_bounds__(kMxT) k_mix(DspTaps t, const float* __restrict
       *reinterpret_cast<uint4*>(o + c0) = u;
     }
   }
-}
-
-template <bool PDL>
-__global__ void k_keep(const bf16* __restrict__ src, const int* __restrict__ rows, const int* __restrict__ slots,
-                       bf16* f) {
-  if constexpr (PDL) p380::enter();
-  const uint4* a = reinterpret_cast<const uint4*>(src + size_t(rows[blockIdx.x]) * H);
-  uint4* d = reinterpret_cast<uint4*>(f + size_t(slots[blockIdx.x]) * H);
-  for (int i = threadIdx.x; i < H / 8; i += blockDim.x) d[i] = a[i];
 }
 
 // ---- per-head RMSNorm + RoPE (one warp a head: lane holds dims lane, lane + 32 | lane + 64, lane + 96) ---------------
@@ -640,6 +632,61 @@ __global__ void k_pick(const float2* __restrict__ cand, int world, int B, int i,
   if (bid == INT_MAX) bid = 0;
   prev[b] = bid, drafts[b * kDspDrafts + i] = bid, qp[b * kDspDrafts + i] = 1.f;
 }
+// P809: a greedy row's confidence (dspark.h DspConf) — kernels/sample p809_greedy_conf.cu's integer weights on this
+// rank's part of the row, against this rank's maximum; the ranks' parts combined after the exchange (k_pick_conf)
+using u64 = unsigned long long;
+static_assert(sizeof(DspConf) == 16, "DspConf: one 16-byte exchanged row");
+constexpr int kConfT = 1024;
+__device__ __forceinline__ u64 conf_w(float d) { return d <= 0.f ? u64(expf(d) * 4294967296.f) : 0ull; }
+template <bool PDL>
+__global__ void __launch_bounds__(kConfT) k_conf_part(const bf16* __restrict__ zh, int Vh,
+                                                      const float2* __restrict__ cand, DspConf* conf) {
+  if constexpr (PDL) p380::enter();
+  const int b = blockIdx.x;
+  const float2 c = cand[b];
+  const float m = c.x;  // this rank's first maximum (NaN as −inf: a −inf maximum weighs every term 0)
+  const uint4* z = reinterpret_cast<const uint4*>(zh + size_t(b) * Vh);
+  u64 w = 0;
+  for (int k = threadIdx.x; k < Vh / 8; k += kConfT) {
+    float x[8];
+    unpack8(z[k], x);
+#pragma unroll
+    for (int e = 0; e < 8; e++) w += conf_w(x[e] - m);
+  }
+  for (int o = 16; o; o >>= 1) w += __shfl_xor_sync(0xffffffffu, w, o);
+  __shared__ u64 sw[kConfT / 32];
+  if ((threadIdx.x & 31) == 0) sw[threadIdx.x >> 5] = w;
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    u64 W = 0;
+    for (int k = 0; k < kConfT / 32; k++) W += sw[k];
+    DspConf o;
+    o.v = m, o.id = __float_as_int(c.y), o.w = W;
+    conf[b] = o;
+  }
+}
+template <bool PDL>
+__global__ void k_pick_conf(const DspConf* __restrict__ conf, int world, int B, int i, int* prev, int* drafts,
+                            float* qp) {
+  if constexpr (PDL) p380::enter();
+  const int b = blockIdx.x * blockDim.x + threadIdx.x;
+  if (b >= B) return;
+  float bv = -INFINITY;
+  int bid = INT_MAX;
+  for (int r = 0; r < world; r++) {  // k_pick's comparisons on the same (value, id): the same token
+    const DspConf p = conf[size_t(b) * world + r];
+    if (better(p.v, p.id, bv, bid)) bv = p.v, bid = p.id;
+  }
+  double S = 0.0;  // Σ_v exp(z_v − max) · 2^32 over the whole row, ranks in order
+  if (bv > -INFINITY)
+    for (int r = 0; r < world; r++) {
+      const DspConf p = conf[size_t(b) * world + r];
+      if (p.v > -INFINITY && p.v <= bv) S += double(p.w) * exp(double(p.v) - double(bv));
+    }
+  const double one = 4294967296.0;
+  if (bid == INT_MAX) bid = 0;
+  prev[b] = bid, drafts[b * kDspDrafts + i] = bid, qp[b * kDspDrafts + i] = float(one / (S > one ? S : one));
+}
 template <bool PDL>
 __global__ void k_qrows(const bf16* __restrict__ full, int V, int vreal, float* out) {
   if constexpr (PDL) p380::enter();
@@ -711,10 +758,6 @@ void dsp_mix(DspTaps taps, int K, const float* alpha, const bf16* nw, bf16* out,
   if (K <= 0) return;
   DSP_GO(k_mix, dim3(K), dim3(kMxT), 0, s, pdl, taps, alpha, nw, out, out_ld, out5);
 }
-void dsp_keep(const bf16* src, const int* rows, const int* slots, int n, bf16* f, cudaStream_t s, bool pdl) {
-  if (n <= 0) return;
-  DSP_GO(k_keep, dim3(n), dim3(128), 0, s, pdl, src, rows, slots, f);
-}
 void dsp_ctx_kv(const bf16* kv, long long kv_ld, const DspCtxRow* meta, int K, const bf16* knorm, const float* inv,
                 DspCaches c, cudaStream_t s, bool pdl) {
   if (K <= 0) return;
@@ -775,6 +818,15 @@ void dsp_argmax(const float2* part, int nb, int B, float2* cand, cudaStream_t s,
 }
 void dsp_pick(const float2* cand, int world, int B, int i, int* prev, int* drafts, float* qp, cudaStream_t s, bool pdl) {
   DSP_GO(k_pick, dim3(cdiv(B, 64)), dim3(64), 0, s, pdl, cand, world, B, i, prev, drafts, qp);
+}
+void dsp_conf_part(const bf16* zh, int B, int Vh, const float2* cand, DspConf* conf, cudaStream_t s, bool pdl) {
+  if (B <= 0) return;
+  if (Vh % 8 || reinterpret_cast<uintptr_t>(zh) % 16) qlog::fail("dspark", "conf: Vh %d (multiple of 8), 16-B rows", Vh);
+  DSP_GO(k_conf_part, dim3(B), dim3(kConfT), 0, s, pdl, zh, Vh, cand, conf);
+}
+void dsp_pick_conf(const DspConf* conf, int world, int B, int i, int* prev, int* drafts, float* qp, cudaStream_t s,
+                   bool pdl) {
+  DSP_GO(k_pick_conf, dim3(cdiv(B, 64)), dim3(64), 0, s, pdl, conf, world, B, i, prev, drafts, qp);
 }
 void dsp_qrows(const bf16* full, int B, int V, int vreal, float* out, cudaStream_t s, bool pdl) {
   DSP_GO(k_qrows, dim3(cdiv(V, 1024), B), dim3(256), 0, s, pdl, full, V, vreal, out);

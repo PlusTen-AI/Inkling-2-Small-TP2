@@ -60,8 +60,9 @@
 // k block are contiguous); an output split (trellis dim 1, svh) is not contiguous: copy it at load into its own
 // [in/16, out_rank/16, 16·bits] buffer (several column ranges — e.g. q | k | v of a fused wqkv — gathered into one).
 // Cuts at multiples of 128 (the Hadamard blocks).
-// Requirements: in, out multiples of 128; bits 4 … 8; x 16-byte aligned, ldx % 4 == 0; y [M, ldy] (ldy 0 = out); trellis
-// 16-byte aligned; M ≤ 65535 · 16; y (and the row stride ldy) 16-byte aligned for fp32, 8-byte for bf16.
+// Requirements: in, out multiples of 128; in ≤ 12288 (exl3_split: a k group of ≤ 1536 at most 8 groups — a larger in
+// stops at its first call with "no k split"); bits 4 … 8; x 16-byte aligned, ldx % 4 == 0; y [M, ldy] (ldy 0 = out);
+// trellis 16-byte aligned; M ≤ 65535 · 16; y (and the row stride ldy) 16-byte aligned for fp32, 8-byte for bf16.
 #pragma once
 #include <cuda_fp16.h>
 #include <cstddef>

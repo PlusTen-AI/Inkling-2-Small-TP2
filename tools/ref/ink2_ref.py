@@ -26,7 +26,7 @@ The model (per token, residual = block attention residuals, blocks of 6 layers):
 TP: --tp 2 (default: the engine's world size) emulates the two TP rounding points: wo as two head-half partials (bf16
 each, summed once in fp32 in rank order, one rounding) and the MoE combine per rank, then the same all-reduce. The MoE
 split: --moe-split tp (default, the engine's plan in CLAUDE.md: every expert's intermediate in halves 1152 + 1152, each
-rank's down partial per slot rounded to bf16, its 8 slots summed in fp32 → bf16) or ep (vLLM's TP2: experts 0..191 |
+rank's down partial per slot kept fp32, its 8 slots summed in fp32 → bf16 once, as moe.h) or ep (vLLM's TP2: experts 0..191 |
 192..383, each rank's own slots' down rows summed in fp32 → bf16). --tp 1: one rounding each.
 Options of this engine (CLAUDE.md §1 exception): --int8 attention projections (wq_du, wk_dv, wv_dv, wr_du, gate_attn,
 wo_ud) and unembed through the INT8 g32 copy (scale = fp16(amax/127) per 32 consecutive K of a row, q = clamp(rint(w /

@@ -230,23 +230,7 @@ void run(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, cudaSt
   prep(w, x, M, ldx, static_cast<uint32_t*>(ws), reinterpret_cast<float*>(static_cast<char*>(ws) + xf_bytes(w, M)), r,
        a);
   launch<K, XT>(r, a, nullptr, nullptr, st);
-  const int S = a.S;
-  float* zp = a.z;
-  cudaLaunchConfig_t f = {};  // P1301's finish (P1303 form), a programmatic dependent
-  f.gridDim = dim3(w.out / 128, cdiv(M, 4));
-  f.blockDim = dim3(128);
-  f.stream = st;
-  cudaLaunchAttribute fa[1];
-  fa[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-  fa[0].val.programmaticStreamSerializationAllowed = 1;
-  f.attrs = fa;
-  f.numAttrs = 1;
-  if (S == 2) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 2>, zp, w.svh, y, M, w.out, S, ldy));
-  else if (S == 3) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 3>, zp, w.svh, y, M, w.out, S, ldy));
-  else if (S == 4) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 4>, zp, w.svh, y, M, w.out, S, ldy));
-  else if (S == 6) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 6>, zp, w.svh, y, M, w.out, S, ldy));
-  else if (S == 8) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 8>, zp, w.svh, y, M, w.out, S, ldy));
-  else CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, zp, w.svh, y, M, w.out, S, ldy));
+  finish_split<OUT>(a.z, w.svh, y, M, w.out, a.S, ldy, st);  // P1301's finish (P1303 form)
 }
 
 }  // namespace mid

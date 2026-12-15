@@ -14,7 +14,7 @@
 //              keys [lo, p + 8) (lo = 0 on the full layer 2, max(0, p − 1024) on the local layers 0, 1, 3, 4)
 //   Markov     the rnn_hidden head's sequential step (gate / candidate / out of the fp32 rnn_proj rows, each op rounded
 //              to bf16 as the reference), the folded head's softcapped logits (30) of this rank's vocabulary part,
-//              greedy candidates (value, id) per rank, and the draws' q rows
+//              greedy candidates (value, id) per rank (P809: with the rank's confidence part), and the draws' q rows
 // Cache rows (this rank, kvh kv heads): K[kvh][128] ‖ V[kvh][128] — bf16 (kvh · 512 bytes) or, a layer with fp8 set (the
 // full layer when the engine's KV is FP8: it grows with the context), e4m3 unit scale (kvh · 256 bytes; satfinite RNE
 // from the fp32 value, read back exactly — the target KV's convention, kernels/attn). The drafter's precision is free
@@ -77,8 +77,6 @@ struct DspSeq {
 // out5[k · 4608] (null: not made); alpha [6][8] fp32, nw [6][4608] (dflare_norm weights, mix j's at nw + j · 4608)
 void dsp_mix(DspTaps taps, int K, const float* alpha, const bf16* nw, bf16* out, long long out_ld, bf16* out5,
              cudaStream_t s, bool pdl = false);
-// f[slots[k]] = src[rows[k]] (4608 wide), n pairs (device arrays): a slot's draft source
-void dsp_keep(const bf16* src, const int* rows, const int* slots, int n, bf16* f, cudaStream_t s, bool pdl = false);
 
 // ---- context K/V -----------------------------------------------------------------------------------------------------
 // kv [5][K][2 · kvh · 128] (per layer the k_proj_ctx ‖ v_proj_ctx rows of this rank, layer stride kv_ld elements),
@@ -131,6 +129,22 @@ void dsp_argmax(const float2* part, int nb, int B, float2* cand, cudaStream_t s,
 // after the exchange: cand [B][world] → token = the first maximum (ties: the lower rank = the lower id); prev[b] = token,
 // drafts[b · 7 + i] = token, qp[b · 7 + i] = 1
 void dsp_pick(const float2* cand, int world, int B, int i, int* prev, int* drafts, float* qp, cudaStream_t s, bool pdl = false);
+// P809 spec_greedy (core/spec.h SpecRule thg; the drafter's own confidence of a greedy draft, the stopping rule's input
+// only — no token depends on it). A rank's part of row b (16 B, the exchanged row): its first maximum (value, id) and
+//   w = Σ_{v in this rank's part} ⌊fl(exp(z_v − value)) · 2^32⌋   (uint64; a term not ≤ 0 — a NaN — weighs 0)
+// (as kernels/sample greedy_conf_rows: an integer sum, the same whatever the threads' split)
+struct DspConf {
+  float v;
+  int id;
+  unsigned long long w;
+};
+// zh [B][Vh] (dsp_logits' rows of this step), cand [B] (dsp_argmax) → conf [B] (one CTA a row)
+void dsp_conf_part(const bf16* zh, int B, int Vh, const float2* cand, DspConf* conf, cudaStream_t s, bool pdl = false);
+// after the exchange: conf [B][world] → the token as dsp_pick (the same comparisons on (value, id): the same token),
+// prev / drafts as dsp_pick, qp[b · 7 + i] = 1 / max(Σ_r w_r · exp(v_r − v_max) / 2^32, 1) (ranks in order, fp64) — the
+// softmax at temperature 1 of the draft's full row at its argmax; every rank the same value from the same rows
+void dsp_pick_conf(const DspConf* conf, int world, int B, int i, int* prev, int* drafts, float* qp, cudaStream_t s,
+                   bool pdl = false);
 // full bf16 rows [B][V] → fp32 rows [B][V] (ids ≥ vreal: −inf)
 void dsp_qrows(const bf16* full, int B, int V, int vreal, float* out, cudaStream_t s, bool pdl = false);
 // sampled draws: prev[b] = tok[b], drafts[b · 7 + i] = tok[b], qp[b · 7 + i] = prob[b]; rows b with temp[b] > 0:

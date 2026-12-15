@@ -55,7 +55,6 @@ PATCH_FIXED = {
     "kv_pool": "init (the pool made at start)",
     "lin12_prefill": "load (the prefill linears' bf16 copy is not uploaded)",
     "copy_draft": "server (scheduler: copy drafts)",
-    "verify_cost": "server (scheduler: VerifyCost)",
     "moe_pf_bf16slot": "load (P2720: the MoE scratch's prefill slot outputs sized bf16 at load — off with a chunk > half "
                        "the scratch fails; a prefill rounding rule, not bitwise its base by design)",
 }
@@ -63,8 +62,9 @@ PATCH_FIXED = {
 
 def draft_args(S):
     """draft_init's args (docs/iface.md §1.2; engine/tests/bind/engine.cpp): P684 spec_adapt's rule from serve.model.toml
-    [decode] — th (spec_th: t2 … t7), fixed (spec_fixed), solo (spec_solo). S None (tests): serve.model.toml's
-    defaults. INK2_SPEC_TH (the engine's) wins over spec_th."""
+    [decode] — th (spec_th: t2 … t7; P809's greedy thresholds the same, the binding's spec_rule), fixed (spec_fixed),
+    solo (spec_solo). S None (tests): serve.model.toml's defaults. INK2_SPEC_TH / INK2_SPEC_THG (the engine's) win
+    over spec_th."""
     if S is None:
         import settings  # (server/settings.py, stdlib only)
         S = settings.defaults()[0]
@@ -122,10 +122,9 @@ VARIANTS = {}
 SHARED = {}
 # MODEL: MemAvailable (GiB) a node needs before a start (./start.sh check): the rank's weights + a working KV pool.
 # 0 = not checked.
-# the rank's engine at the default 8192-row chunk (engine_gib 103.2) + 4 slots' state 0.45 + one 1M-token request's
-# caches 10.0 ≈ 114 (server.memory_free_gib comes on top: main.py)
-# 12-03 after the INT8-only attention: engine ~98.8 at chunk 8192 + the vision tower + slots 0.45 + one 1M request
-# (TOKEN_BYTES: 9.0 GiB at the default FP8 KV + FP8 drafter KV)
+# the rank's engine at the default 8192-row chunk (engine_gib(8192) without the tower: ENGINE_GIB 97.3 + CHUNK_GIB 1.5
+# = 98.8, since 12-03's INT8-only attention) + the vision tower + 4 slots' state 0.45 + one 1M-token request's caches
+# (TOKEN_BYTES: 9.0 GiB at the default FP8 KV + FP8 drafter KV) (server.memory_free_gib comes on top: main.py)
 NEED_MEM_GIB = int(-(-(98.8 + VISION_GIB + 0.45 + 1048576 * TOKEN_BYTES / 2**30) // 1))
 # MODEL: the checkpoint's weight files, shell globs in its folder (./start.sh: the checkpoint's fingerprint — a shard in
 # a subfolder adds its glob, e.g. "tensors/*.safetensors").

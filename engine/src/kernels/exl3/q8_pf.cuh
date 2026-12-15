@@ -51,7 +51,7 @@ template <int K>
 struct Lay {
   static constexpr int TW = 8 * K, A_ST = BM * BK, B_ST = KT * 8 * TW * 4, Z_ST = BM * 8;
   static constexpr int STAGE = A_ST + B_ST + Z_ST;
-  static constexpr int ST = 3 * STAGE <= 99 * 1024 ? 3 : 2;
+  static constexpr int ST = 3 * STAGE <= kSmemBlock ? 3 : 2;
   static constexpr int EPI = BM * PS * 4 + BM * 4;  // the fp32 F tile + the rows' Z
   static constexpr int SMEM = ST * STAGE > EPI ? ST * STAGE : EPI;
 };
