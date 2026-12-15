@@ -120,8 +120,10 @@ slot: the 40 local layers' rings of 1,024 + 64 rows (FP8, 1 KiB a row; bf16 2 Ki
 - Forced tokens (thinking budget, loop guard) replace the last token (`spec_last`): that sequence's drafts are dropped
   and its next round verifies none.
 - Verify lengths: a sampling request's drafts are drawn from the drafter's own distribution and verified whole (a
-  length chosen from their content would bias them); P684 cuts one sequence's chain by a stopping rule on the drafts'
-  own probabilities; P230 `verify_cost` (off) shortens greedy sequences' verification by expected tokens per ms.
+  length chosen from their content would bias them); P684 cuts each sequence's verified drafts by a stopping rule on
+  the drafts' own probabilities (a stopping time of the drafts; rounds of ≤ `decode.spec_solo` 4 sequences, larger
+  ones `spec_fixed`), greedy ones too with P809 `spec_greedy` (off by default; the drafter's probability of its argmax
+  at temperature 1, the same thresholds).
 - `/metrics` speculative counters (vLLM's names) count the scheduler's rounds; the warm-up is not in them.
 
 ## Caches and the KV pool

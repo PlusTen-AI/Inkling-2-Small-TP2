@@ -1,5 +1,5 @@
 # plus.toml — this engine's names and its common-layer pin. Read at run time by the server and the tests
-# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py, engine/CMakeLists.txt:
+# (server/names.py), the shell tools (tools/names.sh: sed) and the build (engine/tests/ext.py:
 # -DPLUS_NS=<short> -DPLUS_ENVP=<env> -D<env>_PATCH=PLUS_PATCH). Keep every line `key = "value"` (no quotes inside).
 # A new model: fill these in, write patches.def's entries as <env>_PATCH(…), docker/Dockerfile's names by hand (its
 # sha256 is the deployed image tag).
@@ -21,5 +21,5 @@ folder = "Inkling-2-Small-Plus"
 # model files that replace a common file of the same path (each one a reason; empty when the model uses common/ as is)
 overrides = [
 ]
-# optional: common sources this engine has but does not compile (engine/tests/ext.py, CMakeLists), e.g. a frame part the
+# optional: common sources this engine has but does not compile (engine/tests/ext.py), e.g. a frame part the
 # model's own step assembly replaces — build_skip = [ "engine/src/core/<file>.cc", … ]

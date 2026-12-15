@@ -199,6 +199,28 @@ __global__ void __launch_bounds__(128) finish_kernel(const float* z, const half*
   }
   finish_store<OUT>(v, lane, svh, col, y, size_t(row) * ldy + col);
 }
+// a split call's finish (partials z [S][M][out] → y), a programmatic dependent: finish_kernel<OUT, S> (P1303's form,
+// S ∈ {2, 3, 4, 6, 8} — exl3_split's), the runtime-S base when fin is false (the fused path's P1303 switch) or S is
+// another. The one dispatch of the fused path (P1301), P1309 (mid) and P1310 (fr); both forms give the same bits
+template <int OUT>
+void finish_split(const float* z, const half* svh, void* y, int M, int out, int S, int ldy, cudaStream_t st,
+                  bool fin = true) {
+  cudaLaunchConfig_t f = {};
+  f.gridDim = dim3(out / 128, cdiv(M, 4));
+  f.blockDim = dim3(128);
+  f.stream = st;
+  cudaLaunchAttribute fa[1];
+  fa[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  fa[0].val.programmaticStreamSerializationAllowed = 1;
+  f.attrs = fa;
+  f.numAttrs = 1;
+  if (fin && S == 2) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 2>, z, svh, y, M, out, S, ldy));
+  else if (fin && S == 3) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 3>, z, svh, y, M, out, S, ldy));
+  else if (fin && S == 4) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 4>, z, svh, y, M, out, S, ldy));
+  else if (fin && S == 6) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 6>, z, svh, y, M, out, S, ldy));
+  else if (fin && S == 8) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 8>, z, svh, y, M, out, S, ldy));
+  else CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, z, svh, y, M, out, S, ldy));
+}
 
 template <class XT>
 __global__ void __launch_bounds__(128) rotate_kernel(const XT* x, int ldx, const half* suh, half* xh, int in) {
@@ -333,22 +355,7 @@ void launch_fused(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ld
     else if (h8) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, PF8, true, MB>, a));
     else if (pdl) CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true, true, PF>, a));
     else CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, false, true, PF>, a));
-    cudaLaunchConfig_t f = {};
-    f.gridDim = dim3(w.out / 128, cdiv(M, 4));
-    f.blockDim = dim3(128);
-    f.stream = st;
-    cudaLaunchAttribute fa[1];
-    fa[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    fa[0].val.programmaticStreamSerializationAllowed = 1;
-    f.attrs = fa;
-    f.numAttrs = 1;
-    const float* z = static_cast<const float*>(ws);
-    if (!exl3_model().fin) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, z, w.svh, y, M, w.out, S, ldy));
-    else if (S == 2) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 2>, z, w.svh, y, M, w.out, S, ldy));
-    else if (S == 3) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 3>, z, w.svh, y, M, w.out, S, ldy));
-    else if (S == 4) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 4>, z, w.svh, y, M, w.out, S, ldy));
-    else if (S == 6) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 6>, z, w.svh, y, M, w.out, S, ldy));
-    else CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 8>, z, w.svh, y, M, w.out, S, ldy));
+    finish_split<OUT>(static_cast<const float*>(ws), w.svh, y, M, w.out, S, ldy, st, exl3_model().fin);
   } else if (pdl) {
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, fused_kernel<K, XT, OUT, true>, a));
   } else {

@@ -44,10 +44,13 @@ kv_dtype = "fp8"
 
 [decode]
 # P684 spec_adapt (patches.def; core/spec.h SpecRule, applied by model/dspark.cc): DSpark draws all 7 drafts of its block
-# every round (the drafting costs the same), the rule only chooses how many of them the round verifies. A sampled
-# sequence in a round of ≤ spec_solo sequences verifies draft j (j ≥ 2) while the product of drafts 1 … j − 1's own q
-# probabilities is ≥ spec_th[j − 2] (a stopping time of the drafts: the same output law); greedy sequences and rounds
-# of more sequences verify spec_fixed. Lossless either way: only a round's verify rows change.
+# every round (the drafting costs the same), the rule only chooses how many of them the round verifies. A sequence in a
+# round of ≤ spec_solo sequences verifies draft j (j ≥ 2) while the product of drafts 1 … j − 1's own q probabilities
+# is ≥ spec_th[j − 2] (a stopping time of the drafts: the same output law) — a sampled one with the probabilities it was
+# drawn with, a greedy one under P809 spec_greedy (off by default until the weights' check) with the drafter's
+# probability of its argmax at temperature 1, against the same spec_th (one rule for every temperature; INK2_SPEC_THG
+# sets greedy thresholds apart). With P809 off (the default), greedy sequences verify spec_fixed; so do rounds of more
+# than spec_solo sequences. Lossless either way: only a round's verify rows change.
 # Measured 12-03 on TP2 (8K context, thinking + code, T 1.0, engine/tests/spec_cal.py): 800 one-sequence rounds with
 # every draft verified — drafts 1 … 7 accepted 0.78 0.60 0.46 0.36 0.29 0.22 0.17 (P(≥ j accepted)); the product of
 # the earlier drafts' q is a coarse estimate (P(≥ j) 0.03–0.13 below 0.05, ~0.8 above 0.9) — and a round's wall by
@@ -56,13 +59,7 @@ kv_dtype = "fp8"
 # 16.09 (a flat optimum at 0.15–0.25; every draft: 18.37); 4 sequences, rule (≤ 4) 8.26 vs 7 fixed 9.47 (6 fixed 9.14).
 spec_th = [0.2, 0.2, 0.2, 0.2, 0.2, 0.2]  # drafts 2 … 7
 spec_solo = 4    # the rule in rounds of ≤ 4 sequences (measured at 1 and 4; larger rounds: spec_fixed)
-spec_fixed = 7   # the whole block (vLLM's num_speculative_tokens)
-# P230 verify_cost's table (off by default; with drawn drafts it shortens greedy sequences only): verify step ms by its
-# rows R = 1 … 32 (TP2, 8K: one sequence 1 … 3 rows, then 4 sequences × 1 … 8 rows, linear between), draft_ms = the
-# rest of a one-sequence round (drafting 7.6 + accept / commit 0.1).
-verify_ms = [26.4, 34.2, 38.4, 50.4, 54.9, 59.5, 64.0, 68.5, 71.7, 75.0, 78.3, 81.6, 84.7, 87.8, 90.9, 94.0, 96.9, 99.8,
-             102.8, 105.7, 107.9, 110.2, 112.4, 114.7, 116.4, 118.0, 119.7, 121.3, 124.1, 126.8, 129.6, 132.3]
-draft_ms = 7.7
+spec_fixed = 7   # the whole block (vLLM's num_speculative_tokens; greedy sequences with P809 off)
 
 [thinking]
 # Inkling-2's effort is a number 0 … 0.99 in the prompt ("Thinking effort level: 0.9", 0.9 when none is named).

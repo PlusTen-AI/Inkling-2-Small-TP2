@@ -52,7 +52,7 @@ cp serve.local.toml.example serve.local.toml   # set the worker, its cable addre
 
 Nothing is installed on the hosts: everything runs in one Docker image, both Sparks the very same one.
 
-**Engine: Plus 1.1.20** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
+**Engine: Plus 1.1.21** (`/version`), a C++/CUDA inference engine and OpenAI-compatible server for this one
 model. It serves [`thinkingmachines/Inkling-2-Small`](https://huggingface.co/thinkingmachines/Inkling-2-Small)
 (`885d78b`) as quantized by Mia's AI Lab
 ([`Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw`](https://huggingface.co/Mia-AiLab/Inkling-2-Small-EXL3-2.55bpw),
@@ -360,15 +360,16 @@ Numbers are one list across the plus engines (common 1–999, formats 1000s, blo
 | --- | --- |
 | 1, 76, 77, 79, 118–120, 131, 133, 708, 709 | Two-rail RDMA all-reduce and all-gathers, their launch order, staging and small-call plan, copy-engine staging (also after a graph capture) |
 | 4, 13, 61, 98, 114–115, 165, 670–671, 772–773, 900 | Linears: prefill GEMM tiles, a lossless 12-bit copy of bf16 weights, small-step linears, paired and grouped launches, kernel choices from the model's measured table |
-| 16, 19, 168, 230, 684 | Block verification, sparse logits, copy drafts, verify lengths by cost, a stopping rule on one sequence's drafts |
+| 16, 19, 168, 684, 809 | Block verification, sparse logits, copy drafts, a stopping rule on each sequence's drafts (greedy ones too with 809) |
 | 125, 146 | The KV pool, prefix checkpoints |
-| 75, 201, 260–261, 350, 380, 383, 530–531, 672–673, 4400 | Step CUDA graphs (cut in parts, more of them cached), prefill in lanes (four for long chunks) with sequence-parallel projections, a paced L2 prefetch under the collectives, decode PDL, up to 128 rows a decode step, the frame's side chains and lane all-reduces |
+| 75, 201, 260–261, 350, 380, 383, 530–531, 672–673, 4400 | Step CUDA graphs (cut in parts, more of them cached), prefill in lanes (four for long chunks), a paced L2 prefetch under the collectives, decode PDL, up to 128 rows a decode step, the frame's side chains and lane all-reduces |
 | 2900–2902, 2904, 2905, 2907, 2909 | Attention: decode launch order and prefetch, page lookups a tile, early bias loads; the prefill core's two warp groups taking turns on the tensor cores, its softmax tail and output loads |
 | 2607, 2717, 2720 | MoE router launches for decode and prefill, prefill slot outputs |
-| 751, 3108–3110 | DSpark drafting: inputs as one pinned copy, PDL, context rows, drafts agreed across the ranks |
+| 751, 3108, 3110 | DSpark drafting: inputs as one pinned copy, PDL, drafts agreed across the ranks |
 | 4402 | The vision tower's rows in lanes |
 
-Off by default (measured, not faster here, or not lossless together with another): 19, 133, 230, 708, 709, 772, 773.
+Off by default (measured, not faster here; no effect on this model; or not measured here yet): 19, 133, 261, 708, 709,
+772, 773, 809.
 
 ## Layout
 

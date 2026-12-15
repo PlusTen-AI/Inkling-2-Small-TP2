@@ -22,6 +22,7 @@
 #include "model/vision.h"
 #include "iface_bind.h"
 #include "lp_bind.h"
+#include "spec_bind.h"
 
 using namespace PLUS_NS;
 
@@ -30,21 +31,13 @@ std::unique_ptr<Engine> E;
 std::unique_ptr<Spec> g_spec;  // the sampling of run() (core/spec first draws) and the draft rounds
 SpecTarget g_tg;
 std::map<int, SpecSeq> g_sq;   // per slot: its speculative sequence (spec_begin)
-std::vector<PenSeen> g_pen;    // per slot; cnt == nullptr until pen_begin
-int* g_ptok = nullptr;         // pen_begin / pen_add tokens
-size_t g_ptok_cap = 0;
-constexpr uint64_t kSeedAcc = 0x9E3779B97F4A7C15ull, kSeedFirst = 0xD1B54A32D192ED03ull;
+spb::Pens g_pen;               // per slot (spec_bind.h)
 
-torch::Tensor rows_out(const float* lg, int R) {
-  auto out = torch::empty({int64_t(R), kVocab}, torch::dtype(torch::kFloat32).device(torch::kCUDA));
-  CUDA_CHECK(cudaMemcpyAsync(out.data_ptr(), lg, out.numel() * 4, cudaMemcpyDeviceToDevice, E->stream()));
-  CUDA_CHECK(cudaStreamSynchronize(E->stream()));
-  return out;
-}
+torch::Tensor rows_out(const float* lg, int R) { return spb::rows_out(lg, R, kVocab, E->stream()); }
 void spec_make() {
   g_spec = std::make_unique<Spec>(E->cfg().slots, E->cfg().logit_rows, E->cfg().draft ? kDspDrafts : 0, kVocab,
                                   E->stream());
-  g_spec->xr_first = kSeedFirst, g_spec->xr_acc = kSeedAcc;
+  spb::keyed_streams(*g_spec);  // (the first-draw and accept keys of its earlier releases)
   g_spec->rule.fixed = kDspDrafts;  // P684's fixed count: the whole block until draft_init's args say otherwise
   E->spec = g_spec.get();
   g_tg = E->target();
@@ -54,49 +47,7 @@ Spec& spec() {
   if (!g_spec) spec_make();
   return *g_spec;
 }
-std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) {
-  std::vector<SpecSeq*> v;
-  for (int s : slots) {
-    auto it = g_sq.find(s);
-    if (it == g_sq.end()) qlog::fail("spec", "slot %d has no speculative sequence (spec_begin)", s);
-    v.push_back(&it->second);
-  }
-  return v;
-}
-SpecSeq seq_of(int slot, double temp, int64_t seed, int top_k, double top_p, double min_p, double rep, double freq,
-               double pres) {
-  SpecSeq q;
-  q.slot = slot, q.temp = float(temp), q.seed = uint64_t(seed), q.top_k = top_k, q.top_p = float(top_p);
-  q.min_p = float(min_p), q.rep = float(rep), q.freq = float(freq), q.pres = float(pres);
-  if (rep != 1.0 || freq != 0.0 || pres != 0.0) {
-    if (!g_pen.at(slot).cnt) qlog::fail("run", "slot %d: penalties without pen_begin", slot);
-    q.pen = g_pen[slot];
-  }
-  return q;
-}
-void put_tokens(const std::vector<int>& t) {
-  if (t.size() > g_ptok_cap) {
-    if (g_ptok) CUDA_CHECK(cudaFree(g_ptok));
-    g_ptok_cap = std::max<size_t>(t.size(), 4096);
-    CUDA_CHECK(cudaMalloc(&g_ptok, g_ptok_cap * sizeof(int)));
-  }
-  if (!t.empty()) CUDA_CHECK(cudaMemcpyAsync(g_ptok, t.data(), t.size() * 4, cudaMemcpyHostToDevice, E->stream()));
-}
-void pen_tokens(const PenSeen& p, const std::vector<int>& toks) {  // the counts of toks added to p
-  cudaStream_t s = E->stream();
-  put_tokens(toks);
-  const PenSeq one{p, 1.f, 0.f, 0.f};
-  const int ts[2] = {0, int(toks.size())};
-  PenSeq* dq = nullptr;
-  int* dt = nullptr;
-  CUDA_CHECK(cudaMalloc(&dq, sizeof one));
-  CUDA_CHECK(cudaMalloc(&dt, sizeof ts));
-  CUDA_CHECK(cudaMemcpyAsync(dq, &one, sizeof one, cudaMemcpyHostToDevice, s));
-  CUDA_CHECK(cudaMemcpyAsync(dt, ts, sizeof ts, cudaMemcpyHostToDevice, s));
-  penalty_add(dq, 1, g_ptok, dt, nullptr, nullptr, kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-  cudaFree(dq), cudaFree(dt);
-}
+std::vector<SpecSeq*> seqs_of(const std::vector<int>& slots) { return spb::seqs_of(g_sq, slots); }
 
 py::dict init(const py::dict& cfg) {
   const ifb::Cfg k = ifb::read_cfg(cfg);
@@ -107,9 +58,10 @@ py::dict init(const py::dict& cfg) {
   c.model_dir = k.model, c.table = k.table, c.rank = k.rank, c.world = k.world, c.head_ip = k.head_ip, c.port = k.port;
   c.slots = k.slots, c.ctx = k.ctx, c.max_rows = k.max_rows, c.logit_rows = k.logit_rows, c.kv_pool = k.pool;
   c.draft = k.draft;
-  // cfg.extra (server/model.py init_extra): the INT8 linears (default on) and the KV format (kv_dtype, default int4)
+  // cfg.extra (server/model.py init_extra): the INT8 linears (default on) and the KV format (kv_dtype, default fp8 —
+  // serve.model.toml [model] kv_dtype's)
   c.int8 = k.get("int8", "1") != "0" && k.get("int8", "1") != "False";
-  const std::string kd = k.get("kv_dtype", "int4");
+  const std::string kd = k.get("kv_dtype", "fp8");
   if (kd != "int4" && kd != "fp8" && kd != "bf16") qlog::fail("init", "kv_dtype %s (int4, fp8 or bf16)", kd.c_str());
   c.kv_dtype = kd == "int4" ? 2 : kd == "fp8" ? 1 : 0;
   // tests only (spec_cal.py --dsp-kv): the drafter's full-layer KV format apart from kv_dtype (the server never sets it)
@@ -117,7 +69,7 @@ py::dict init(const py::dict& cfg) {
   {
     py::gil_scoped_release nogil;
     E = std::make_unique<Engine>(c);
-    g_pen.assign(k.slots, PenSeen{nullptr, nullptr, nullptr});
+    g_pen.init(k.slots, kVocab);
   }
   py::dict f = ifb::facts(k.world, kVocab, kSpecRows, c.draft ? kDspDrafts : 0);
   f["int8"] = c.int8, f["kv_dtype"] = kd, f["vocab_real"] = kVocabReal;
@@ -135,10 +87,7 @@ void close_engine() {
   CUDA_CHECK(cudaDeviceSynchronize());
   g_sq.clear();
   g_spec.reset();
-  for (auto& p : g_pen)
-    if (p.cnt) cudaFree(p.cnt), cudaFree(p.ids), cudaFree(p.n);
-  g_pen.clear();
-  if (g_ptok) cudaFree(g_ptok), g_ptok = nullptr, g_ptok_cap = 0;
+  g_pen.free_all();
   E.reset();
 }
 
@@ -169,45 +118,28 @@ std::vector<int> run(int kind, const std::vector<int>& ids, const std::vector<in
                      const std::vector<double>& pres) {
   ifb::check_kind(kind, ifb::kRunKinds, "run");
   const int B = int(slot.size());
-  std::vector<SpecSeq> q;
-  for (int b = 0; b < B; b++) {
-    q.push_back(seq_of(slot[b], temp[b], seed[b], top_k[b], top_p[b], min_p[b], rep[b], freq[b], pres[b]));
-    q.back().pos = int(ctr[b]);
-  }
+  std::vector<SpecSeq> q = spb::run_seqs(g_pen, slot, temp, top_k, top_p, min_p, seed, ctr, rep, freq, pres, "run");
   Spec& sp = spec();
   py::gil_scoped_release nogil;
-  for (int b = 0; b < B; b++)
-    if (kind == kDecode && q[b].penal()) pen_tokens(q[b].pen, {ids[ss[b + 1] - 1]});
+  spb::run_counts(g_pen, kind, q, ids, ss, E->stream());
   float* lg = const_cast<float*>(E->step(kind, ids, pos, slot, ss, false));
   std::vector<int> out(B);
   for (int b = 0; b < B; b++) out[b] = sp.first(q[b], lg + size_t(b) * kVocab);
   return out;
 }
 
-void pen_begin(int slot, const std::vector<int>& prompt) {
-  auto& p = g_pen.at(slot);
-  cudaStream_t s = E->stream();
-  if (!p.cnt) {
-    CUDA_CHECK(cudaMalloc(&p.cnt, kVocab * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMalloc(&p.ids, kVocab * sizeof(int)));
-    CUDA_CHECK(cudaMalloc(&p.n, sizeof(int)));
-  }
-  penalty_reset(p, kVocab, s);
-  put_tokens(prompt);
-  if (!prompt.empty()) penalty_prompt(p, g_ptok, int(prompt.size()), kVocab, s);
-  CUDA_CHECK(cudaStreamSynchronize(s));
-}
-void pen_add(int slot, const std::vector<int>& toks) {
-  auto& p = g_pen.at(slot);
-  if (!p.cnt || toks.empty()) return;
-  pen_tokens(p, toks);
-}
+void pen_begin(int slot, const std::vector<int>& prompt) { g_pen.begin(slot, prompt, E->stream()); }
+void pen_add(int slot, const std::vector<int>& toks) { g_pen.add(slot, toks, E->stream()); }
 
 // P684 spec_adapt's rule (core/spec.h SpecRule; both ranks): th = [t2, t3, …] (empty: keep), fixed drafts and solo
-// sequences (≤ 0: keep) → the rule now as [fixed, solo, t2, t3, …]
+// sequences (≤ 0: keep) → the rule now as [fixed, solo, t2, t3, …]. P809's greedy thresholds thg follow th (one rule
+// for every temperature) unless INK2_SPEC_THG names them (read by Spec)
 std::vector<double> spec_rule(const std::vector<double>& th, int fixed, int solo) {
   SpecRule& r = spec().rule;
   for (size_t i = 0; i < th.size() && i + 2 <= size_t(kSpecRuleMax); i++) r.th[i + 2] = float(th[i]);
+  const char* genv = std::getenv(PLUS_ENV("SPEC_THG"));
+  if (!(genv && *genv))
+    for (int i = 2; i <= kSpecRuleMax; i++) r.thg[i] = r.th[i];
   if (fixed > 0) r.fixed = fixed;
   if (solo > 0) r.solo = solo;
   std::vector<double> out{double(r.fixed), double(r.solo)};
@@ -215,8 +147,8 @@ std::vector<double> spec_rule(const std::vector<double>& th, int fixed, int solo
   return out;
 }
 
-// args (server/model.py draft_args: serve.model.toml [decode] spec_th / spec_fixed / spec_solo): P684's rule; INK2_SPEC_TH
-// (read by Spec) wins over th
+// args (server/model.py draft_args: serve.model.toml [decode] spec_th / spec_fixed / spec_solo): P684's rule (P809's
+// greedy thresholds the same: spec_rule); INK2_SPEC_TH / INK2_SPEC_THG (read by Spec) win over th
 py::dict draft_init(const std::string& kind, const py::dict& args) {
   if (!E->cfg().draft) qlog::fail("spec", "draft_init: the drafter was not made (init cfg.draft)");
   if (kind != "dspark") qlog::fail("spec", "draft_init %s (this engine: dspark)", kind.c_str());
@@ -241,7 +173,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
                double freq, double pres, bool draft) {
   if (lrow < 0 || lrow >= E->logit_rows_last()) qlog::fail("spec", "logit row %d of %d", lrow, E->logit_rows_last());
   Spec& sp = spec();
-  SpecSeq& q = g_sq[slot] = seq_of(slot, temp, seed, top_k, top_p, min_p, rep, freq, pres);
+  SpecSeq& q = g_sq[slot] = spb::seq_of(g_pen, slot, temp, seed, top_k, top_p, min_p, rep, freq, pres, "run");
   q.pos = int(E->history(slot));
   py::gil_scoped_release nogil;
   const int tok = sp.first(q, const_cast<float*>(E->step_logits()) + size_t(lrow) * kVocab);
@@ -251,8 +183,7 @@ int spec_begin(int slot, double temp, int64_t seed, int lrow, int top_k, double 
 }
 
 std::vector<std::vector<int>> spec_round(const std::vector<int>& slots, bool draft_next, const std::vector<int>& caps) {
-  auto v = seqs_of(slots);
-  for (size_t i = 0; i < v.size(); i++) v[i]->cap = caps.empty() ? 0 : caps.at(i);
+  auto v = spb::round_seqs(g_sq, slots, caps, spb::kCapsSet);
   Spec& sp = spec();
   py::gil_scoped_release nogil;
   return sp.round(g_tg, v, draft_next, false, 0.f);
@@ -262,10 +193,7 @@ std::vector<int> spec_copy(int slot, const std::vector<int>& copy, int cap, int 
   auto v = seqs_of({slot});
   v[0]->cap = cap;
   // ≤ kSpecRows − 1 copied rows (a sequence's rows a decode-kind step), below the cap, the verify rows inside the context
-  int k = std::min<int>(int(copy.size()), kSpecRows - 1);
-  if (cap > 0) k = std::min(k, cap - 1);
-  k = std::max(0, std::min<int>(k, int(E->cfg().ctx) - 2 - v[0]->pos));
-  const std::vector<int> c(copy.begin(), copy.begin() + k);
+  const std::vector<int> c = spb::copy_rows(copy, kSpecRows, cap, E->cfg().ctx, v[0]->pos);
   Spec& sp = spec();
   py::gil_scoped_release nogil;
   if (c.empty()) return sp.round(g_tg, v, draft_next, false, 0.f)[0];

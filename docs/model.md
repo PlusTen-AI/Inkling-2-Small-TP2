@@ -287,8 +287,9 @@ Needed (K_gu, K_d) pairs: **(2, 3), (2, 4), (3, 3)**. Needed tile K: **2, 3, 4**
 ## INT8 copies (this engine's exception to the checkpoint precision)
 
 Attention projections (`wq_du`, `wr_du`, `gate_attn`, `wk_dv`, `wv_dv`, `wo_ud`) and `unembed` are read through an INT8
-group-32 copy on decode / verify steps (prefill steps read the bf16 weights; `attn_sink_proj`, router, norms, sconv,
-attn_res and the rel projection always as stored). Per weight row, groups of 32 consecutive inputs:
+group-32 copy on every step kind — decode, verify and prefill (prefill rows through the tiled INT8 GEMM, the same
+per-row bits; no bf16 copy is kept; `[model] int8 = false`: bf16 everywhere). `attn_sink_proj`, router, norms, sconv,
+attn_res and the rel projection always as stored. Per weight row, groups of 32 consecutive inputs:
 
 ```
 scale_g = fp16(amax_g / 127)                       # round to nearest

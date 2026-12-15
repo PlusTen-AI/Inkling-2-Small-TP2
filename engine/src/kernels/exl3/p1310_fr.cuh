@@ -187,15 +187,7 @@ void launch2(const A1& a0, const A1& a1, cudaStream_t st) {
 // the base finish (finish_kernel<OUT, S>, P1303 form) of a P1310 call
 template <int OUT>
 void finish(const A1& a, void* y, int ldy, cudaStream_t st) {
-  cudaLaunchAttribute at[1];
-  cudaLaunchConfig_t f = p400::pdl_cfg(dim3(a.out / 128, cdiv(a.M, 4)), 128, 0, st, at);
-  const int S = a.S;
-  if (S == 2) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 2>, a.z, a.svh, y, a.M, a.out, S, ldy));
-  else if (S == 3) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 3>, a.z, a.svh, y, a.M, a.out, S, ldy));
-  else if (S == 4) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 4>, a.z, a.svh, y, a.M, a.out, S, ldy));
-  else if (S == 6) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 6>, a.z, a.svh, y, a.M, a.out, S, ldy));
-  else if (S == 8) CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT, 8>, a.z, a.svh, y, a.M, a.out, S, ldy));
-  else CUDA_CHECK(cudaLaunchKernelEx(&f, finish_kernel<OUT>, a.z, a.svh, y, a.M, a.out, S, ldy));
+  finish_split<OUT>(a.z, a.svh, y, a.M, a.out, a.S, ldy, st);
 }
 // P1305 / P1306's finish kernels read an FArgs (z, svh, M, out, S)
 FArgs fargs(const A1& a) {

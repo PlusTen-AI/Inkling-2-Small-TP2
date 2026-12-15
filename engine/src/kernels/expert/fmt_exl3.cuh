@@ -36,16 +36,22 @@
 //   kMcg  (cb 1)  x = s · 0xCBAC1FED (mod 2^32); x = (x & 0x8FFF8FFF) ^ 0x3B603B60; v = fp16(lo16(x)) + fp16(hi16(x))
 //                 (one fp16 add, round to nearest: codebook.cuh decode_mcg_product_2 / decode_3inst<1>). The checkpoint's
 //                 `mcg` scalar only marks the codebook (its value is the multiplier, never read).
-// Half-integer K (HalfK, Tile<7>) is mul1 only. Tile<4> = K 2 (16 words a tile), integer K 2 / 3 / 4 take either codebook.
+// Half-integer K (HalfK, Tile<5> = K 2.5, Tile<7> = K 3.5) is mul1 only. Tile<4> = K 2 (16 words a tile), integer
+// K 2 / 3 / 4 take either codebook.
+// A half-integer tile is the same ring at every tile of a matrix (exllamav3 b1adc573 quant/frac.cu: every 256-weight
+// tile 16·K uint16, positions alternating KA / KA + 1 new bits inside the tile — not tiles of alternating widths); the
+// trellis is [in/16, out/16, 16·K] as at the integer rates (cpu/moe_mul1.cpp scalar_tiles: tile (k, n) at (k·nt + n)).
 //
 // ---- expert groups (Grp<K2, CB>: the Inkling expert regimes) ------------------------------------------------------
 // A group = KT k tiles (KT 4 at K 2, else 2) × 2 tiles m (gate | up of one column tile, or down tiles 2j, 2j + 1),
 // packed at load (Grp::pos) so that one 16-byte load a lane carries the warp's words of all 2·KT tiles: a warp request of
-// 512 B (K 2, K 4) / 384 B (K 3: lanes 24–31 load lanes 0–7's words again, same sectors). Lane L's 4 words are
+// 512 B (K 2, K 4) / 448 B (K 3.5) / 384 B (K 3) / 320 B (K 2.5: lanes kW … 31 load lanes 0 … 31 − kW's words again,
+// same sectors). Lane L's 4 words are
 //   K 2: word L % 16 of tile m = L / 16 at k tiles kk = 0..3        (pos(kk, m, i) = 4·(16 m + i) + kk)
-//   K 3, K 4: word hold(L) of tile m at k tile kk, component 2 kk + m  (pos(kk, m, i) = 4 i + 2 kk + m)
+//   K 2.5, 3, 3.5, 4: word hold(L) of tile m at k tile kk, component 2 kk + m  (pos(kk, m, i) = 4 i + 2 kk + m)
 // and Grp::dec gives tile (kk, m)'s two B fragments from them (the words reach Tile<K2>::dec / lane_frag as from a plain
-// tile: same values).
+// tile: same values; a half-integer tile's dec gathers its lane's words by shuffles from lanes 0 … kW − 1, which hold
+// word i = lane i).
 #pragma once
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -349,7 +355,8 @@ struct HalfK {
   static constexpr int kNW = (31 + d(7) + 16 + 31) / 32;  // words a lane's windows can touch
   static_assert(d(7) + 16 <= 64 && kNW <= 3, "windows within two words after the shift");
   __device__ static __forceinline__ int word(int lane) { return lane < kW ? lane : lane - kW; }
-  __device__ static __forceinline__ void dec(uint32_t w, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+  // the 16-bit states of lane's positions 8·lane … 8·lane + 7 (w = this lane's word(lane) of the tile)
+  __device__ static __forceinline__ void states(uint32_t w, int lane, uint32_t (&s)[8]) {
     const int f = 4 * lane * kB2 + KA - 16 + 128 * kB2;  // first window bit, + one ring (positive)
     const int off = f & 31;
     int i = (f >> 5) % kW;
@@ -360,9 +367,12 @@ struct HalfK {
       i = i + 1 == kW ? 0 : i + 1;
     }
     const uint32_t hi = __funnelshift_l(ww[1], ww[0], off), mid = __funnelshift_l(ww[2], ww[1], off);
-    uint32_t s[8];
 #pragma unroll
     for (int j = 0; j < 8; ++j) s[j] = window16(hi, mid, 0u, d(j));
+  }
+  __device__ static __forceinline__ void dec(uint32_t w, int lane, uint32_t (&b0)[2], uint32_t (&b1)[2]) {
+    uint32_t s[8];
+    states(w, lane, s);
     const half2 v0 = mul1_2(s[0], s[1]), v1 = mul1_2(s[2], s[3]);
     const half2 v2 = mul1_2(s[4], s[5]), v3 = mul1_2(s[6], s[7]);
     b0[0] = *reinterpret_cast<const uint32_t*>(&v0);
@@ -388,6 +398,12 @@ struct Tile<7, CB> : HalfK<3> {  // K 3.5: 28 words, lanes 28–31 load words 0�
   static_assert(CB == kMul1, "half-integer K: mul1 only");
   static constexpr int kG = 8;  // decode kernels: k tiles a lane loads ahead (loads only; layer 5 T = 6: 4 / 6 / 8 →
                                 // 607 / 594 / 577 µs, T = 1 150 µs at all three)
+};
+template <int CB>
+struct Tile<5, CB> : HalfK<2> {  // K 2.5: 20 words, lanes 20–31 load words 0–11 again (same sectors) and use the
+                                 // others'; lane L's windows (from bit 20L + 2 − 16, 34 bits) lie in 3 words
+  static_assert(CB == kMul1, "half-integer K: mul1 only");
+  static constexpr int kG = 8;
 };
 template <int CB>
 struct Tile<6, CB> {  // K 3 (sc_3.00bpw): 24 words, lanes 24–31 load words 0–7 again (same sectors) and use the others';
@@ -466,15 +482,19 @@ __device__ __forceinline__ uint4 ldw4(const uint32_t* p) {  // weight stream: re
 }
 template <int K2, int CB = kMcg>
 struct Grp {
-  static_assert(K2 == 4 || K2 == 6 || K2 == 8, "integer K 2 / 3 / 4");
+  static_assert(K2 >= 4 && K2 <= 8, "K 2 / 2.5 / 3 / 3.5 / 4");
+  static_assert(K2 % 2 == 0 || CB == kMul1, "half-integer K: mul1 only");
   using TL = Tile<K2, CB>;
   static constexpr int KT = K2 == 4 ? 4 : 2;      // k tiles a group
-  static constexpr int kGW = KT * 2 * TL::kW;     // words a group: 128 (K 2, K 4) / 96 (K 3)
+  static constexpr int kGW = KT * 2 * TL::kW;     // words a group: 128 (K 2, K 4) / 80 (K 2.5) / 96 (K 3) / 112 (K 3.5)
   // word i of tile m at k tile kk → its place in the group
   __host__ __device__ static constexpr int pos(int kk, int m, int i) {
     return K2 == 4 ? 4 * (16 * m + i) + kk : 4 * i + 2 * kk + m;
   }
-  __device__ static __forceinline__ int hold(int lane) { return K2 == 6 ? (lane < 24 ? lane : lane - 24) : lane; }
+  __device__ static __forceinline__ int hold(int lane) {
+    if constexpr (K2 == 5 || K2 == 7) return lane < TL::kW ? lane : lane - TL::kW;
+    else return K2 == 6 ? (lane < 24 ? lane : lane - 24) : lane;
+  }
   __device__ static __forceinline__ uint4 load(const uint32_t* g, int lane) { return ldw4(g + 4 * hold(lane)); }
   // tile (kk, m) of the group whose words this lane loaded as v (kk, m constant after unrolling)
   __device__ static __forceinline__ void dec(const uint4& v, int kk, int m, int lane, uint32_t (&b0)[2],
@@ -498,7 +518,8 @@ struct Grp {
 // Weights. mul1's value is affine in the state's byte sum s (0 … 1020): v = fp16((1024 + s) · k_inv + k_bias). The
 // 8-bit form keeps q = ((s + 2) >> 2) − 128 (−128 … 127) and v ≈ kQ8A · q + kQ8B: kQ8A = 4 · k_inv (exact), kQ8B the
 // mean remainder over all 65,536 states (least squares gives the same to 5 digits). Error over the states: rms 0.00757
-// = 0.76 % of v's spread (FP8 e4m3 of v: 2.66 %). mcg and half-integer K: no 8-bit form (static_asserts).
+// = 0.76 % of v's spread (FP8 e4m3 of v: 2.66 %). mcg: no 8-bit form (static_asserts); half-integer K: the expert tiles
+// (tile_dec8 / grp_dec8 at K2 5 / 7 — the value is the state's, whatever the rate), not lane_frag8.
 // Activations. Per row and 128-block of k (a Hadamard block): the fp32 operand x = H128(x_in · suh) · kHad (no fp16
 // step), amax = max |x| over the block, inv = 127 / amax, q = rint(x · inv) (|q| ≤ 127), s = amax / 127 (amax 0: s 0,
 // q 0) — q8_scale / q8_round. A row's Z = Σ over its blocks in order from +0 of zs = s · Σq (fp32, each one rounding).
@@ -562,11 +583,22 @@ __device__ __forceinline__ void lane_frag8(const uint32_t (&w)[lane_words<K>()],
     c1 = h4_e4m3(mul1_2(s[4], s[5]), mul1_2(s[6], s[7]));
   }
 }
-// Tile<K2>::dec in an 8-bit form (integer K 2 / 3 / 4, mul1)
+// Tile<K2>::dec in an 8-bit form (K 2 / 2.5 / 3 / 3.5 / 4, mul1). Half-integer K: HalfK's states (Tile<K2>::dec's
+// windows), then the same per-state bytes as the integer rates (the 8-bit value is a function of the state alone)
 template <int K2, int FM = kQ8Int>
 __device__ __forceinline__ void tile_dec8(uint32_t w, int lane, uint32_t& c0, uint32_t& c1, int src0 = 0) {
-  static_assert(K2 == 4 || K2 == 6 || K2 == 8, "integer K 2 / 3 / 4");
-  if constexpr (K2 == 8) {
+  static_assert(K2 >= 4 && K2 <= 8, "K 2 / 2.5 / 3 / 3.5 / 4");
+  if constexpr (K2 == 5 || K2 == 7) {
+    uint32_t s[8];
+    HalfK<K2 / 2>::states(w, lane, s);
+    if constexpr (FM == kQ8Int) {
+      c0 = mul1_q8x4(s[0], s[1], s[2], s[3]);
+      c1 = mul1_q8x4(s[4], s[5], s[6], s[7]);
+    } else {
+      c0 = h4_e4m3(mul1_2(s[0], s[1]), mul1_2(s[2], s[3]));
+      c1 = h4_e4m3(mul1_2(s[4], s[5]), mul1_2(s[6], s[7]));
+    }
+  } else if constexpr (K2 == 8) {
     const uint32_t ww[2] = {__shfl_sync(0xffffffffu, w, (lane + 31) & 31), w};
     lane_frag8<4, FM>(ww, lane, c0, c1);
   } else if constexpr (K2 == 6) {

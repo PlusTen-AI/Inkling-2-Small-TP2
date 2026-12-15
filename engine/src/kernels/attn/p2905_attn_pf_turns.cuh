@@ -1,5 +1,6 @@
-// p2905_attn_pf_turns.cuh — P2905 attn_pf_turns: the prefill-kind attention core (attn.cu core_k<8, 64, KF, true, …>)
-// as two groups of 4 warps taking turns on the tensor cores (HY4 P2021's schedule). Included by attn.cu inside its
+// p2905_attn_pf_turns.cuh — P2905 attn_pf_turns: the prefill-kind attention core (the GQA library's
+// core_k<InkGqa, 8, 64, KF, true, …>, kernels/gqa/core.cuh) as two groups of 4 warps taking turns on the tensor cores
+// (HY4 P2021's schedule). Included by attn.cu inside its
 // anonymous namespace (CoreArgs, the constants and helpers), selected by patch::on(attn_pf_turns).
 //
 // Bitwise contract — every output element is the base's: the same item (row tile of 128 (token, head) rows, KV head),
@@ -123,7 +124,7 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
     if constexpr (I4) {  // key gt / 2, groups 2·(gt & 1) and + 1: their codes and scales
       const int key = gt >> 1, pr = gt & 1, j = j0 + key;
       const bool ok = j >= lo && j <= hi;
-      const uint8_t *src = reinterpret_cast<const uint8_t*>(A.qc), *ssrc = src;
+      const uint8_t *src = reinterpret_cast<const uint8_t*>(A.q), *ssrc = src;
       if (ok) {
         const uint8_t* rp;
         if (A.kvw && j >= p0) rp = A.kvw + (long)(r0 + j - p0) * RB;
@@ -143,7 +144,7 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
       for (int k = 0; k < TN * PPK / 128; ++k) {
         const int p = gt + 128 * k, key = p / PPK, c16 = p % PPK, j = j0 + key;
         const bool ok = j >= lo && j <= hi;
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(A.qc);
+        const uint8_t* src = reinterpret_cast<const uint8_t*>(A.q);
         if (ok) {
           const uint8_t* rp;
           if (A.kvw && j >= p0) rp = A.kvw + (long)(r0 + j - p0) * RB;
@@ -193,8 +194,8 @@ __global__ void __launch_bounds__(NW * 32, 1) turns_k(CoreArgs A) {
   if (grp == 1) bar_arrive(1, 256);  // group 0 takes the first turn
   uint32_t qa[8][4], ra[4];
   {
-    const bf16* qA = A.qc + (long)(r0 + rowA / 6) * A.ldqc + (g * 6 + rowA % 6) * kHeadDim;
-    const bf16* qB = A.qc + (long)(r0 + rowB / 6) * A.ldqc + (g * 6 + rowB % 6) * kHeadDim;
+    const bf16* qA = A.q + (long)(r0 + rowA / 6) * A.ldq + (g * 6 + rowA % 6) * kHeadDim;
+    const bf16* qB = A.q + (long)(r0 + rowB / 6) * A.ldq + (g * 6 + rowB % 6) * kHeadDim;
     const bf16* rA = A.rc + (long)(r0 + rowA / 6) * A.ldrc + (g * 6 + rowA % 6) * kDRel;
     const bf16* rB = A.rc + (long)(r0 + rowB / 6) * A.ldrc + (g * 6 + rowB % 6) * kDRel;
 #pragma unroll

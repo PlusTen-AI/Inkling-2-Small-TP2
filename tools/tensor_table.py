@@ -32,7 +32,8 @@ TP = 2 plan (docs/design.md, docs/model.md):
   their value checked here.
 - embed [201024, H] replicated (each rank embeds every token, no all-reduce); unembed by vocab rows (d0: 100512 a
   rank, fp32 logits gathered; the padded rows ≥ 200058 never sampled).
-- DSpark drafter (mtp.safetensors; placed, not loaded yet): q / k / v / k_ctx / v_ctx out split (d0), o in (d1),
+- DSpark drafter (mtp.safetensors; placed here for the record — the loader does not read these rows: model/dspark.cc
+  reads mtp.safetensors itself and slices the same way): q / k / v / k_ctx / v_ctx out split (d0), o in (d1),
   gate / up out (d0), down in (d1), norms / Markov head (markov_w1 [V, 256] an embedding lookup, rnn_proj, hidden_out),
   fuse_weight, mask_embed replicated.
 - Vision tower model.visual.* (bf16 as stored; model/vision.h): like the text layers — q / k / v_proj weight and bias

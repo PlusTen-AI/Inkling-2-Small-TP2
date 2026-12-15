@@ -12,10 +12,10 @@
 //            setting (INK2_MODEL_INT8 / cfg.extra int8), not a patch: off = bf16 always.
 //   bf16     attn_sink_proj, k/v_sconv.weight_proj (full layers' dynamic taps), rel_logits_proj, router, embed, norms,
 //            sconv weights — as stored; fp32: attn_res queries (pre-scaled by 4608^-½ at load), router bias.
-//   KV       a setting ([model] kv_dtype, INK2_MODEL_KV_DTYPE): int4 (default) = the 8 full layers' cached K / V
+//   KV       a setting ([model] kv_dtype, INK2_MODEL_KV_DTYPE): fp8 (default) = FP8 e4m3 unit scale (RNE, saturating:
+//            vLLM's fp8 KV) in the full layers and the local rings; int4 = the 8 full layers' cached K / V
 //            Hadamard-rotated INT4 (attn.h: H128 / √128 per head vector, symmetric 4-bit codes, an fp16 scale a group
-//            of 32) and the local layers' rings FP8; fp8 = FP8 e4m3 unit scale (RNE, saturating: vLLM's fp8 KV) in
-//            both; bf16 = bf16 in both.
+//            of 32) and the local layers' rings FP8; bf16 = bf16 in both.
 #pragma once
 #include <cstdint>
 

@@ -92,7 +92,8 @@ for n, h in have.items():  # the dump's settings against the engine's
         with safe_open(os.path.join(a.ref, f"{n}.safetensors"), "pt") as f:
             md = f.metadata() or {}
         md.setdefault("kv_dtype", "fp8" if md.get("kv_fp8") == "True" else "bf16")
-        want = {"int8": str(bool(a.int8)), "kv_dtype": a.kv_dtype, "tp": "2"}
+        md.setdefault("moe_split", "tp")  # (dumps before ink2_ref.py recorded it: the tp default)
+        want = {"int8": str(bool(a.int8)), "kv_dtype": a.kv_dtype, "tp": "2", "moe_split": "tp"}
         bad = {k: (md.get(k), v) for k, v in want.items() if md.get(k) != v}
         if bad:
             raise SystemExit(f"{n}: dump settings {md} ≠ the engine's {want}: {bad}")

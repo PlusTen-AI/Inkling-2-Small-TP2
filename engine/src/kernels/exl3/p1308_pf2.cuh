@@ -214,26 +214,8 @@ void run_bm(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, cud
   a.ldy = ldy;
   strides(w, a.ks, a.bs);
   const int ns = slabs(M, w.out / 128, BM), rs = cdiv(cdiv(M, BM), ns) * BM;
-  for (int i = 0; i < ns; ++i) {
-    const int r0 = i * rs, rows = std::min(rs, M - r0);
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(cdiv(w.in / 128, 4), rows);
-    cfg.blockDim = dim3(128);
-    cfg.stream = st;
-    cudaLaunchAttribute at;
-    at.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    at.val.programmaticStreamSerializationAllowed = 1;
-    cfg.attrs = &at;
-    cfg.numAttrs = i > 0 ? 1 : 0;  // the first waits for x as an ordinary launch
-    CUDA_CHECK(cudaLaunchKernelEx(&cfg, pf::rot_kernel<XT>, x + size_t(r0) * ldx, ldx, w.suh, xh + size_t(r0) * w.in,
-                                  w.in));
-    TArgs b = a;
-    b.xh = xh + size_t(r0) * w.in, b.M = rows;
-    b.y = OUT == kBF16 ? static_cast<void*>(static_cast<bf16*>(y) + size_t(r0) * ldy)
-                       : static_cast<void*>(static_cast<float*>(y) + size_t(r0) * ldy);
-    if (ns > 1) gemm<K, OUT, BM, true>(b, st);
-    else gemm<K, OUT, BM, false>(b, st);
-  }
+  pf::slab_run<OUT>(w, x, M, ldx, y, ldy, xh, a, ns, rs, st,
+                    [&](const TArgs& b, auto pdl) { gemm<K, OUT, BM, decltype(pdl)::value>(b, st); });
 }
 
 // The shapes P1308 takes (shape only, never M: a shape's prefill rows keep one chain at every chunk size): in and out

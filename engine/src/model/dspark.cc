@@ -7,7 +7,9 @@
 // before any later draft reads them (docs/model.md, drafter: the next block starts at the last kept position + 1 and
 // writes p′ … p′ + 7 first; ring rows of p′ + 7 land outside the window of 1024 + 8).
 // P751 draft_graph: the drafting as one CUDA graph per shape (inputs one pinned copy; the one host wait reads the
-// drafts); P3108 dsp_pdl: the small kernels as programmatic dependents; P3109 dsp_ctx_pin: ctx() without a host wait.
+// drafts); P3108 dsp_pdl: the small kernels as programmatic dependents; P809 spec_greedy (with P684): a greedy draft's
+// q probability = the drafter's own probability of its argmax at temperature 1 (dsp_conf_part / dsp_pick_conf; drawn
+// calls: kernels/sample greedy_conf_rows), so a greedy sequence stops by the same rule (SpecRule thg).
 #include "model/dspark.h"
 
 #include <algorithm>
@@ -128,7 +130,7 @@ DSpark::~DSpark() {
   for (Layer& l : L_) lin_free(l.qkv), lin_free(l.o), lin_free(l.kvc), lin_free(l.gu), lin_free(l.down);
   lin_free(rctx_), lin_free(fold_);
   graphs_.clear();
-  in_.destroy(), cin_.destroy();
+  in_.destroy();
   // (device buffers live as long as the engine; freed with the process)
 }
 
@@ -211,8 +213,7 @@ void DSpark::load(const Init& in) {
   cmix_ = dalloc<bf16>(size_t(kDspLayers) * kPiece * Hh);
   ckv_ = dalloc<bf16>(size_t(kDspLayers) * kPiece * 2 * kvh_ * 128);
   crow5_ = dalloc<bf16>(size_t(crows_) * Hh);
-  cin_.init({size_t(crows_) * sizeof(DspCtxRow)});
-  cmeta_ = reinterpret_cast<DspCtxRow*>(cin_.at(0));
+  cmeta_ = dalloc<DspCtxRow>(size_t(crows_));
   CUDA_CHECK(cudaMallocHost(&hmeta_, size_t(crows_) * sizeof(DspCtxRow)));
   f_ = dalloc<bf16>(size_t(S) * Hh);
   res_ = dalloc<bf16>(size_t(M) * Hh), h_ = dalloc<bf16>(size_t(M) * Hh), qkv_ = dalloc<bf16>(size_t(M) * qkvw);
@@ -226,6 +227,7 @@ void DSpark::load(const Init& in) {
   zf_ = dalloc<float>(size_t(S) * V_), qp_ = dalloc<float>(size_t(S) * kDspDrafts), prob_ = dalloc<float>(S);
   apart_ = dalloc<float2>(size_t(S) * dsp_logit_blocks(Vh_)), cand_ = dalloc<float2>(S);
   cands_ = dalloc<float2>(size_t(S) * W_);
+  conf_ = dalloc<DspConf>(S), confs_ = dalloc<DspConf>(size_t(S) * W_);
   tok_ = dalloc<int>(S), drafts_ = dalloc<int>(size_t(S) * kDspDrafts), otok_ = dalloc<int>(S);
   aws_ = dalloc<uint8_t>(dsp_attn_ws(S, kvh_));
   // a call's inputs, one block (P751 sends it as one pinned copy; the base copies each array)
@@ -302,14 +304,9 @@ void DSpark::ctx(const DspTaps& taps, const std::vector<int>& pos, const std::ve
   const int M = int(pos.size());
   if (M > crows_) qlog::fail("dspark", "ctx: %d rows (load: %d)", M, crows_);
   const std::vector<DspCtxRow> m = ctx_meta(pos, slot);
-  if (patch::on(patch::dsp_ctx_pin)) {  // P3109: one pinned copy, buffers alternating (no wait for this call's)
-    const StepInputs::Up up{cmeta_, m.data(), M * sizeof(DspCtxRow)};
-    cin_.send_pinned(&up, 1, M * sizeof(DspCtxRow), s);
-  } else {
-    CUDA_CHECK(cudaStreamSynchronize(s));  // (the pinned staging of the previous call)
-    std::memcpy(hmeta_, m.data(), M * sizeof(DspCtxRow));
-    CUDA_CHECK(cudaMemcpyAsync(cmeta_, hmeta_, M * sizeof(DspCtxRow), cudaMemcpyHostToDevice, s));
-  }
+  CUDA_CHECK(cudaStreamSynchronize(s));  // (the pinned staging of the previous call)
+  std::memcpy(hmeta_, m.data(), M * sizeof(DspCtxRow));
+  CUDA_CHECK(cudaMemcpyAsync(cmeta_, hmeta_, M * sizeof(DspCtxRow), cudaMemcpyHostToDevice, s));
   ctx_dev(taps, cmeta_, M, prefill, s);
 }
 
@@ -337,7 +334,6 @@ void DSpark::keep(int slot, int row, cudaStream_t s) {
   CUDA_CHECK(cudaMemcpyAsync(f_ + size_t(slot) * kDspHidden, crow5_ + size_t(row) * kDspHidden, kDspHidden * 2,
                              cudaMemcpyDeviceToDevice, s));
 }
-void DSpark::keep_dev(const int* slots, const int* rows, int n, cudaStream_t s) { dsp_keep(crow5_, rows, slots, n, f_, s); }
 
 void DSpark::ar(bf16* x, size_t n, cudaStream_t s) {
   if (W_ > 1) comm_->all_reduce(x, n, false, s, false);
@@ -345,7 +341,7 @@ void DSpark::ar(bf16* x, size_t n, cudaStream_t s) {
 
 const bf16* DSpark::dbg_logits(int i, int b) const { return zh_ + (size_t(i) * B_ + b) * Vh_; }
 
-void DSpark::forward(int B, int hmax, bool drawn, bool pdl, Spec* sp, cudaStream_t s) {
+void DSpark::forward(int B, int hmax, bool drawn, bool conf, bool pdl, Spec* sp, cudaStream_t s) {
   const int M = kDspBlock * B, qkvw = (nqh_ + 2 * kvh_) * 128;
   const size_t HB = size_t(M) * kDspHidden;
   dsp_embed_block(embed_, enorm_, mask_, prev_, B, L_[0].in_ln, res_, h_, s, pdl);
@@ -376,7 +372,15 @@ void DSpark::forward(int B, int hmax, bool drawn, bool pdl, Spec* sp, cudaStream
     lin_forward_q8_f32(fold_, lat_, acc_, B, s);
     bf16* zh = zh_ + size_t(i) * B * Vh_;
     dsp_logits(base_, acc_, fb_, B, i, Vh_, R_ * Vh_, kDspVocabReal, zh, apart_, s, pdl);
-    if (!drawn) {  // greedy: each rank's first maximum, exchanged
+    if (!drawn && conf) {  // greedy, P809: each rank's first maximum and its confidence part (16 B a row), exchanged
+      dsp_argmax(apart_, nb, B, cand_, s, pdl);
+      dsp_conf_part(zh, B, Vh_, cand_, conf_, s, pdl);
+      if (W_ > 1) {
+        const AgPiece pc{conf_, confs_, 16, 16LL * W_, 0, 16, 16};
+        comm_->gather_rows(&pc, 1, B, s, false);
+      }
+      dsp_pick_conf(W_ > 1 ? confs_ : conf_, W_, B, i, prev_, drafts_, qp_, s, pdl);
+    } else if (!drawn) {  // greedy: each rank's first maximum, exchanged
       dsp_argmax(apart_, nb, B, cand_, s, pdl);
       if (W_ > 1) {
         const AgPiece pc{cand_, cands_, 8, 8LL * W_, 0, 8, 8};
@@ -392,6 +396,9 @@ void DSpark::forward(int B, int hmax, bool drawn, bool pdl, Spec* sp, cudaStream
       }
       dsp_qrows(full, B, V_, kDspVocabReal, zf_, s, pdl);
       sample_rows(zf_, B, V_, p_temp_, p_topk_, p_topp_, p_minp_, p_seed_, p_ctr_ + size_t(i) * B, tok_, prob_, s);
+      // P809: the call's greedy rows' prob = their argmax's at temperature 1 (the same full rows on every rank: the
+      // same value); sampled rows keep sample_rows' (a CTA a row that leaves at once)
+      if (conf) greedy_conf_rows(zf_, B, V_, p_temp_, tok_, prob_, s);
       // a plain launch whatever P3108: it reads the draw — as a programmatic dependent of the sampler's cluster
       // kernel it now and then read the token but the probability from before it landed (12-03: qp[0] differing
       // between the ranks, then P684's draft counts and the verify rows → collectives of different sizes, a hang)
@@ -428,6 +435,7 @@ void DSpark::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, bool adapt, long
   if (drawn && !sp) qlog::fail("dspark", "drawn drafts need the Spec (q rows)");
   if (drawn) sp->qs_alloc();
   const bool gv = patch::on(patch::draft_graph);              // P751
+  const bool conf = adapt && sp && patch::on(patch::spec_greedy);  // P809 (with P684): greedy drafts' confidence
   const bool pdl = patch::on(patch::dsp_pdl) && !sync_mode();  // P3108
   if (gv) {  // P751: the call's inputs (seq, tokens, sampling parameters, counters) as one pinned copy, no wait
     std::vector<DspSeq> hs(B);
@@ -483,13 +491,14 @@ void DSpark::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, bool adapt, long
     int hb = 1024;
     while (hb < hmax && hb < 32768) hb *= 2;
     if (hb < hmax) hb = 1 << 24;
-    auto run = [&] { forward(B, hb, drawn, pdl, sp, s); };
+    auto run = [&] { forward(B, hb, drawn, conf, pdl, sp, s); };
     const long qs = drawn ? long(reinterpret_cast<intptr_t>(sp->qs)) : 0L;
-    const size_t nodes = graphs_.run({B, long(drawn), hb, patch::hash(), qs}, 1, 32, s, run, [&](int) { run(); });
+    const size_t nodes =
+        graphs_.run({B, long(drawn) | long(conf) << 1, hb, patch::hash(), qs}, 1, 32, s, run, [&](int) { run(); });
     if (nodes && (++gn_ & (gn_ - 1)) == 0)
       qlog::info("graph", "rank%d · draft graph %ld (B %d%s): %zu nodes", R_, gn_, B, drawn ? ", drawn" : "", nodes);
   } else {
-    forward(B, hmax, drawn, pdl, sp, s);
+    forward(B, hmax, drawn, conf, pdl, sp, s);
   }
   std::vector<int> dr(size_t(B) * kDspDrafts);
   std::vector<float> qp(size_t(B) * kDspDrafts);
@@ -518,11 +527,13 @@ void DSpark::draft(const std::vector<SpecSeq*>& seqs, Spec* sp, bool adapt, long
     SpecSeq& q = *go[b];
     const bool pr = q.temp > 0.f;
     int n = kDspDrafts;
-    // P684: a sampled sequence in a call of ≤ solo sequences stops at the rule (a stopping time of the drafts); greedy
-    // sequences and calls of more sequences verify the rule's fixed count (a length chosen before the draws)
-    if (adapt && sp && pr && B <= sp->rule.solo) {
+    // P684: a sampled sequence in a call of ≤ solo sequences stops at the rule (a stopping time of the drafts: the
+    // decision for draft j + 1 reads q of drafts 1 … j only); with P809 a greedy one too — its qp the argmax's
+    // probability, against thg (any verified length is exact for greedy: the tokens are plain decoding's). Otherwise
+    // the rule's fixed count (a length chosen before the draws). The block drew all 7 either way: only verify rows change
+    if (adapt && sp && (pr || conf) && B <= sp->rule.solo) {
       n = 1;
-      while (sp->rule.next(&qp[size_t(b) * kDspDrafts], n, kDspDrafts)) n++;
+      while (sp->rule.next(&qp[size_t(b) * kDspDrafts], n, kDspDrafts, !pr)) n++;
     } else if (adapt && sp) {
       n = std::min(kDspDrafts, std::max(1, sp->rule.fixed));
     }

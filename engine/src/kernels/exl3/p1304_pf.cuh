@@ -213,18 +213,16 @@ void gemm(const TArgs& a, int S, cudaStream_t st) {
   else CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, true, false, PDL>, a));
 }
 
-// The call (prefill kind any M, dec-kind mid variant; ws = xh [M, in] fp16)
-template <int K, class XT, int OUT>
-void run(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, cudaStream_t st, void* ws) {
-  init();
-  half* xh = static_cast<half*>(ws);
-  const int S = exl3_split(w.in, w.out);
-  TArgs a{xh, reinterpret_cast<const uint32_t*>(w.trellis), w.svh, y, M, w.in, w.out, w.in / 16 / S, 0, 0};
-  a.ldy = ldy;
-  strides(w, a.ks, a.bs);
-  const int ns = slabs(M, w.out), rs = cdiv(cdiv(M, BM), ns) * BM;
+// The slab loop of the prefill kinds — P1304 here, P1308 (pf2) and P1314 (pf3) call it too: ns slabs of rs rows, slab
+// i's rotation x → xh (the first an ordinary launch: it waits for x; the later ones programmatic dependents, as is the
+// GEMM when ns > 1) then gemm(b, std::bool_constant<ns > 1>) on its rows (b: the call's args a on the slab's xh / y /
+// M); an empty last slab (rs · (ns − 1) ≥ M) is skipped. One copy of the launch order for the three kinds
+template <int OUT, class XT, class TA, class G>
+void slab_run(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, half* xh, const TA& a, int ns, int rs,
+              cudaStream_t st, G&& gemm) {
   for (int i = 0; i < ns; ++i) {
     const int r0 = i * rs, rows = std::min(rs, M - r0);
+    if (rows <= 0) break;
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = dim3(cdiv(w.in / 128, 4), rows);
     cfg.blockDim = dim3(128);
@@ -235,13 +233,27 @@ void run(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, cudaSt
     cfg.attrs = &at;
     cfg.numAttrs = i > 0 ? 1 : 0;  // the first waits for x as an ordinary launch
     CUDA_CHECK(cudaLaunchKernelEx(&cfg, rot_kernel<XT>, x + size_t(r0) * ldx, ldx, w.suh, xh + size_t(r0) * w.in, w.in));
-    TArgs b = a;
+    TA b = a;
     b.xh = xh + size_t(r0) * w.in, b.M = rows;
     b.y = OUT == kBF16 ? static_cast<void*>(static_cast<bf16*>(y) + size_t(r0) * ldy)
                        : static_cast<void*>(static_cast<float*>(y) + size_t(r0) * ldy);
-    if (ns > 1) gemm<K, OUT, true>(b, S, st);
-    else gemm<K, OUT, false>(b, S, st);
+    if (ns > 1) gemm(b, std::true_type{});
+    else gemm(b, std::false_type{});
   }
+}
+
+// The call (prefill kind any M, dec-kind mid variant; ws = xh [M, in] fp16)
+template <int K, class XT, int OUT>
+void run(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, cudaStream_t st, void* ws) {
+  init();
+  half* xh = static_cast<half*>(ws);
+  const int S = exl3_split(w.in, w.out);
+  TArgs a{xh, reinterpret_cast<const uint32_t*>(w.trellis), w.svh, y, M, w.in, w.out, w.in / 16 / S, 0, 0};
+  a.ldy = ldy;
+  strides(w, a.ks, a.bs);
+  const int ns = slabs(M, w.out), rs = cdiv(cdiv(M, BM), ns) * BM;
+  slab_run<OUT>(w, x, M, ldx, y, ldy, xh, a, ns, rs, st,
+                [&](const TArgs& b, auto pdl) { gemm<K, OUT, decltype(pdl)::value>(b, S, st); });
 }
 
 }  // namespace pf

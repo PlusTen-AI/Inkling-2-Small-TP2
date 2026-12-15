@@ -3,8 +3,8 @@
 // docs/model.md (drafter; vLLM @71c75dbd), reference tools/ref/dspark_ref.py, kernels
 // kernels/dspark/dspark.h. Precision is the drafter's own (the accept rule keeps the output): every big linear as an
 // INT8 g32 copy (kInt8Only; q‖k‖v, o, gate‖up, down, the folded head, k_ctx‖v_ctx — every step kind), rnn_proj bf16,
-// KV: the full layer's rows (they grow with the context) FP8 e4m3 unit scale when the engine's KV is FP8, else bf16;
-// the 4 local rings bf16.
+// KV: the full layer's rows (they grow with the context) FP8 e4m3 unit scale unless the engine's kv_dtype is bf16 (the
+// default fp8 and int4 both: model.cc Init kv_fp8), bf16 then; the 4 local rings bf16.
 // TP (world 2): q heads 24 / kv heads 4 a rank, o / down input halves → bf16 all-reduce (fp32 rank-order sum), MLP
 // inter 9216 a rank, the vocabulary halves of the shared unembed and of the fold; the Markov chain on both ranks
 // (greedy: each rank's (max, id) exchanged; drawn drafts: the bf16 half rows gathered into full rows, the same draws on
@@ -21,8 +21,9 @@
 //   source     the slot's draft source = the last kept row of the last ctx call: keep(slot, row)
 //   drafting   draft(seqs, spec) inside SpecTarget::draft
 // Host syncs: draft() waits once, for its drafts (the round loop reads them on the host); P751 draft_graph sends its
-// inputs as one pinned copy (no wait before) and replays the drafting as a CUDA graph; ctx() under P3109 does not wait;
-// ctx_dev() never does and is graph-capturable (decode-kind rows: no host input at all).
+// inputs as one pinned copy (no wait before) and replays the drafting as a CUDA graph; ctx() (host rows: tests only —
+// the engine calls ctx_dev) waits for its staging; ctx_dev() never does and is graph-capturable (decode-kind rows: no
+// host input at all).
 #pragma once
 #include <string>
 #include <vector>
@@ -78,12 +79,13 @@ class DSpark {
   void ctx_dev(const DspTaps& taps, const DspCtxRow* meta, int M, bool prefill, cudaStream_t s);
   // slot's draft source = row `row` of the last ctx call (its Markov mix f)
   void keep(int slot, int row, cudaStream_t s);
-  void keep_dev(const int* slots, const int* rows, int n, cudaStream_t s);  // n pairs on the device
 
   // drafts at the sequences' anchors (q.pos, q.last): q.drafts (7, or fewer under P684), q.qp; sampling sequences'
   // drafts drawn from q with their own temp / top_k / top_p / min_p (sp.qd, sp.qs). adapt: P684 (the rule cuts the
-  // drafts of a sampled sequence in a call of ≤ sp.rule.solo sequences; greedy sequences and larger calls: sp.rule.fixed
-  // drafts). Sequences whose block would pass max_pos get no drafts.
+  // drafts of a sampled sequence in a call of ≤ sp.rule.solo sequences, against sp.rule.th; with P809 spec_greedy a
+  // greedy one's too, its qp the argmax's probability at temperature 1, against sp.rule.thg; otherwise sp.rule.fixed
+  // drafts). The block draws all 7 either way: only the verify rows change. Sequences whose block would pass max_pos
+  // get no drafts.
   void draft(const std::vector<SpecSeq*>& seqs, Spec* sp, bool adapt, long max_pos, cudaStream_t s);
 
   // tests: the last draft call's softcapped logits of step i, sequence b (this rank's vocabulary part, bf16 [Vh])
@@ -111,12 +113,13 @@ class DSpark {
   bool fold_ok_ = false, cache_ok_ = false, fp8_ = false;
   // context buffers (pieces of ≤ kCtxPiece rows)
   bf16 *cmix_ = nullptr, *ckv_ = nullptr, *crow5_ = nullptr;  // [5][P][4608] · [5][P][kvc] · [ctx_rows][4608] (f mixes)
-  DspCtxRow *cmeta_ = nullptr, *hmeta_ = nullptr;             // device / pinned [ctx_rows]
+  DspCtxRow *cmeta_ = nullptr, *hmeta_ = nullptr;             // device / pinned [ctx_rows] (ctx()'s host rows)
   bf16* f_ = nullptr;                                         // [slots][4608]
   // drafting buffers (B ≤ slots)
   bf16 *res_, *h_, *qkv_, *o_, *gu_, *act_, *part_, *base_, *rin_, *state_, *lat_, *zh_, *full_;
   float *C_, *acc_, *zf_, *qp_, *prob_;
   float2 *apart_, *cand_, *cands_;
+  DspConf *conf_, *confs_;  // P809: this rank's confidence parts [slots], the gathered ones [slots][world]
   int *tok_, *prev_, *drafts_, *otok_;
   DspSeq *seq_ = nullptr, *hseq_ = nullptr;
   void* aws_ = nullptr;
@@ -127,8 +130,8 @@ class DSpark {
   uint64_t *p_seed_ = nullptr, *p_ctr_ = nullptr;  // [slots], [7][slots]
   void* pin_ = nullptr;                            // pinned staging of a call's parameters
   // P751: seq_, prev_ and the sampling parameters are arrays of in_ (one pinned copy a call), the drafting a graph;
-  // pout_ the drafts / qp read back; P3109: cmeta_ is cin_'s array
-  StepInputs in_, cin_;
+  // pout_ the drafts / qp read back
+  StepInputs in_;
   GraphCache graphs_;
   long gn_ = 0;
   void* pout_ = nullptr;
@@ -137,7 +140,8 @@ class DSpark {
   static constexpr int kAgreeRow = 64;
   uint8_t* agree_ = nullptr;
   void ar(bf16* x, size_t n, cudaStream_t s);
-  void forward(int B, int hmax, bool drawn, bool pdl, Spec* sp, cudaStream_t s);
+  // conf: P809's greedy confidence (greedy rows: dsp_conf_part / dsp_pick_conf; drawn calls: greedy_conf_rows)
+  void forward(int B, int hmax, bool drawn, bool conf, bool pdl, Spec* sp, cudaStream_t s);
 };
 
 }  // namespace PLUS_NS

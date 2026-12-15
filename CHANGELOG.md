@@ -2,6 +2,14 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.21 — 2026-12-15
+- drafting: one drafter rule for every temperature — P809 `spec_greedy` (greedy sequences cut by P684's stopping rule with the drafter's probability of its argmax, the same thresholds) is in, off by default until it is checked on the weights: the served rounds stay 1.1.20's (`decode.spec_solo` 4, greedy sequences `spec_fixed` 7)
+- the engine binding's `kv_dtype` default is `fp8`, as the served setting (the server, patch_check and the gate always pass it: no change in serving)
+- patches: P3109 `dsp_ctx_pin` retired with the dead drafter code it served; P261 `pf_sp` off (this model's step marks no op sequence-parallel, so it never ran); P230 `verify_cost` retired (it was off; the common server's verify-length table is gone)
+- concurrency: the common layer's new scheduling settings stay at their defaults here, as before (`server.decode_rounds` 1, `prefill_shortest` 0, `prefill_pack` off, `prefill_gather_idle_ms` 0, `pool_full` "end"); an idle conversation's history is no longer cut when a new one shares only its start (prefix checkpoints)
+- the common layer from `common-1.6.19` to `common-1.6.20`: GQA attention core and memory helpers as common libraries (the same code), the bindings' sampling / speculative glue in one header, one media URL fetch for every model (public addresses only), `/v1/completions` prompt checks and `stop`, a worker waits for the head as long as the head waits for it, `./stop.sh` checks only this run's leftovers
+- image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.20 — 2026-12-13
 - common: prompt-end prefix checkpoints make room in a full pool (warm long prompts reuse len − 1 again); chunk-end checkpoints thinned; /metrics prefix_ckpt counters
 - image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)

@@ -27,7 +27,7 @@ constexpr int BM = 128, BK = 64, KT = BK / 16, NW = 8, NTH = 32 * NW, GM = 8, PS
 template <int K>
 struct Lay {
   static constexpr int TW = 8 * K, A_ST = BM * BK * 2, B_ST = KT * 8 * TW * 4, STAGE = A_ST + B_ST;
-  static constexpr int ST = 4 * STAGE <= 99 * 1024 ? 4 : 3;
+  static constexpr int ST = 4 * STAGE <= kSmemBlock ? 4 : 3;
   static constexpr int SMEM = ST * STAGE > BM * PS * 4 ? ST * STAGE : BM * PS * 4;
 };
 
@@ -209,27 +209,8 @@ void run(const Exl3Lin& w, const XT* x, int M, int ldx, void* y, int ldy, cudaSt
   strides(w, ks, bs);
   a.ks = ks, a.bs = bs;
   const int ns = slabs(M, w.in, w.out), rs = cdiv(cdiv(M, BM), ns) * BM;
-  for (int i = 0; i < ns; ++i) {
-    const int r0 = i * rs, rows = std::min(rs, M - r0);
-    if (rows <= 0) break;
-    cudaLaunchConfig_t cfg = {};
-    cfg.gridDim = dim3(cdiv(w.in / 128, 4), rows);
-    cfg.blockDim = dim3(128);
-    cfg.stream = st;
-    cudaLaunchAttribute at;
-    at.id = cudaLaunchAttributeProgrammaticStreamSerialization;
-    at.val.programmaticStreamSerializationAllowed = 1;
-    cfg.attrs = &at;
-    cfg.numAttrs = i > 0 ? 1 : 0;  // the first waits for x as an ordinary launch
-    CUDA_CHECK(cudaLaunchKernelEx(&cfg, pf::rot_kernel<XT>, x + size_t(r0) * ldx, ldx, w.suh, xh + size_t(r0) * w.in,
-                                  w.in));
-    TArgs b = a;
-    b.xh = xh + size_t(r0) * w.in, b.M = rows;
-    b.y = OUT == kBF16 ? static_cast<void*>(static_cast<bf16*>(y) + size_t(r0) * ldy)
-                       : static_cast<void*>(static_cast<float*>(y) + size_t(r0) * ldy);
-    if (ns > 1) gemm<K, OUT, true>(b, S, st);
-    else gemm<K, OUT, false>(b, S, st);
-  }
+  pf::slab_run<OUT>(w, x, M, ldx, y, ldy, xh, a, ns, rs, st,
+                    [&](const TArgs& b, auto pdl) { gemm<K, OUT, decltype(pdl)::value>(b, S, st); });
 }
 
 }  // namespace pf3
