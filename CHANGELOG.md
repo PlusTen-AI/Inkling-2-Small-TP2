@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.23 — 2026-12-18
+- common: the start check waits while a node's memory comes back after the image was sent to the worker (at most 300 s, only while it rises); outputs unchanged
+- image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.22 — 2026-12-17
 - common: OpenAI predicted outputs as a copy-draft source, measuring tools follow the served KV pool, EXL3 prefill / decode and vision attention options, the prefill fill_more and checkpoint-at-prefix hooks; outputs unchanged by default
 - image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
