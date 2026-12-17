@@ -12,6 +12,13 @@
 
 namespace PLUS_NS {
 void exl3d_set_model(const Exl3Model& m);
+// exl3d_k.cu: the prefill kinds' parts alone (test_exl3d.py --dsv41-pf)
+void exl3d_gemm_only(const Exl3Lin& w, int which, const half* xh, int M, void* y, bool f32, cudaStream_t st);
+void exl3d_rot_only(const Exl3Lin& w, const bf16* x, int M, int ldx, half* xh, cudaStream_t st);
+std::vector<int> exl3d_kinfo(int which);
+#ifdef PLUS_EXL3_PFA
+void exl3d_rot_ahead(const Exl3Lin& w, const bf16* x, int M, int ldx, half* xh, int* cnt, cudaStream_t st);
+#endif
 }
 namespace exl3d_hy4 {  // the staged HY4 TU (tests/test_exl3d.py): mode 0 fp32 · 1 bf16 · 2 acc; dec = exl3_dec_step
 void init() __attribute__((weak));
@@ -54,13 +61,34 @@ std::pair<torch::Tensor, void*> out_buf(int M, int out, int ld, int off, at::Ten
   return {t, static_cast<char*>(t.data_ptr()) + size_t(off) * t.element_size()};
 }
 
-// switches in exl3_dense.h's order (pdl nocl deep fin pf pair epi w2 pf2 mid mid_fr mid_pair mid_tk | dk pf3):
-// 13 (P1300–P1312; P1313 / P1314 keep the library's defaults, off) or 15
+// switches in exl3_dense.h's order (pdl nocl deep fin pf pair epi w2 pf2 mid mid_fr mid_pair mid_tk | dk pf3 |
+// dk2 dkn | dkt | pfa): 13 (P1300–P1312; the others keep the library's defaults, off), 15, 17, 18 or 19
 void set_model(std::vector<bool> s) {
-  TORCH_CHECK(s.size() == 13 || s.size() == 15, "13 or 15 switches");
+#if defined(PLUS_EXL3_PFA)
+  constexpr size_t NS = 19;
+#elif defined(PLUS_EXL3_DK16)
+  constexpr size_t NS = 18;  // a base library without P1321
+#elif defined(PLUS_EXL3_LINEAR_N)
+  constexpr size_t NS = 17;  // a base library without P1324
+#else
+  constexpr size_t NS = 15;  // a base library without P1319 / P1320
+#endif
+  TORCH_CHECK(s.size() == 13 || s.size() == 15 || s.size() == 17 || s.size() == 18 || s.size() == 19,
+              "13, 15, 17, 18 or 19 switches");
+  TORCH_CHECK(s.size() <= NS, "the library has ", NS, " switches");
   P::Exl3Model m;
-  bool* f[15] = {&m.pdl, &m.nocl, &m.deep, &m.fin, &m.pf, &m.pair, &m.epi, &m.w2, &m.pf2, &m.mid, &m.mid_fr, &m.mid_pair,
-                 &m.mid_tk, &m.dk, &m.pf3};
+  bool* f[NS] = {&m.pdl, &m.nocl, &m.deep, &m.fin, &m.pf, &m.pair, &m.epi, &m.w2, &m.pf2, &m.mid, &m.mid_fr, &m.mid_pair,
+                 &m.mid_tk, &m.dk, &m.pf3
+#ifdef PLUS_EXL3_LINEAR_N
+                 , &m.dk2, &m.dkn
+#endif
+#ifdef PLUS_EXL3_DK16
+                 , &m.dkt
+#endif
+#ifdef PLUS_EXL3_PFA
+                 , &m.pfa
+#endif
+  };
   for (size_t i = 0; i < s.size(); ++i) *f[i] = s[i];
   P::exl3d_set_model(m);
 }
@@ -144,6 +172,67 @@ std::vector<torch::Tensor> pair(int op, std::vector<torch::Tensor> ta, std::vect
   return {y, yb};
 }
 
+#ifdef PLUS_EXL3_LINEAR_N  // P1320 (a base library may not have it)
+// exl3_linear_n over members ws[i] = [tr, suh, svh], xs[i] [M, in] (row stride ldx, unit column stride), ys[i] bf16
+// [M, out] (row stride ldy: a window of a wider buffer is fine), one workspace (none allocated here: graph capture).
+// Returns whether the call was taken.
+bool into_n(std::vector<std::vector<torch::Tensor>> ws, std::vector<torch::Tensor> xs, std::vector<torch::Tensor> ys,
+            torch::Tensor wsp) {
+  const int n = int(ws.size());
+  TORCH_CHECK(n >= 1 && n <= 4 && int(xs.size()) == n && int(ys.size()) == n, "1 … 4 members");
+  std::vector<P::Exl3Lin> w(n);
+  std::vector<P::Exl3Call> c(n);
+  const int M = int(xs[0].size(0));
+  for (int i = 0; i < n; ++i) {
+    w[i] = lin(ws[i][0], ws[i][1], ws[i][2]);
+    TORCH_CHECK(xs[i].stride(1) == 1 && xs[i].size(1) == w[i].in && xs[i].size(0) == M &&
+                xs[i].scalar_type() == torch::kBFloat16, "x [M, in] bf16");
+    TORCH_CHECK(ys[i].stride(1) == 1 && ys[i].size(1) == w[i].out && ys[i].size(0) == M &&
+                ys[i].scalar_type() == torch::kBFloat16, "y [M, out] bf16");
+    c[i] = P::Exl3Call{&w[i], reinterpret_cast<const bf16*>(xs[i].data_ptr()), int(xs[i].stride(0)),
+                       reinterpret_cast<bf16*>(ys[i].data_ptr()), int(ys[i].stride(0))};
+  }
+  return P::exl3_linear_n(c.data(), n, 0, M, cur(), wsp.numel() ? wsp.data_ptr() : nullptr);
+}
+int64_t ws_bytes_n(std::vector<std::vector<torch::Tensor>> ws, int M) {
+  std::vector<P::Exl3Lin> w;
+  for (auto& t : ws) w.push_back(lin(t[0], t[1], t[2]));
+  std::vector<const P::Exl3Lin*> p;
+  for (auto& x : w) p.push_back(&x);
+  return int64_t(P::exl3_ws_bytes_n(p.data(), int(p.size()), M));
+}
+#endif
+// the prefill kinds' GEMM alone on xh [M, in] fp16 into y [M, out] (bf16 or fp32): which 0 P1304, 1 P1314, 2 P1308;
+// the rotation alone (x bf16 [M, in], any row stride → xh); a GEMM kernel's {regs, dyn smem, CTAs an SM, threads}
+void gemm_only(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor xh, int which, torch::Tensor y) {
+  const auto w = lin(tr, suh, svh);
+  TORCH_CHECK(xh.scalar_type() == torch::kHalf && xh.is_contiguous() && xh.size(1) == w.in, "xh [M, in] fp16");
+  TORCH_CHECK(y.is_contiguous() && y.size(0) == xh.size(0) && y.size(1) == w.out, "y [M, out]");
+  const bool f = y.scalar_type() == torch::kFloat32;
+  TORCH_CHECK(f || y.scalar_type() == torch::kBFloat16, "y fp32 / bf16");
+  P::exl3d_gemm_only(w, which, reinterpret_cast<const half*>(xh.data_ptr()), int(xh.size(0)), y.data_ptr(), f, cur());
+}
+void rot_into(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, torch::Tensor xh) {
+  const auto w = lin(tr, suh, svh);
+  TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && x.stride(1) == 1 && x.size(1) == w.in, "x [M, in] bf16");
+  TORCH_CHECK(xh.scalar_type() == torch::kHalf && xh.is_contiguous() && xh.size(0) == x.size(0) && xh.size(1) == w.in,
+              "xh [M, in] fp16");
+  P::exl3d_rot_only(w, reinterpret_cast<const bf16*>(x.data_ptr()), int(x.size(0)), int(x.stride(0)),
+                    reinterpret_cast<half*>(xh.data_ptr()), cur());
+}
+#ifdef PLUS_EXL3_PFA
+// P1321's rotation alone: x bf16 [M, in] → xh [M, in] fp16, its counters into cnt (int32, ≥ cdiv(M, 64))
+void rot_ahead(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x, torch::Tensor xh,
+               torch::Tensor cnt) {
+  const auto w = lin(tr, suh, svh);
+  TORCH_CHECK(x.scalar_type() == torch::kBFloat16 && x.stride(1) == 1 && x.size(1) == w.in, "x [M, in] bf16");
+  TORCH_CHECK(xh.scalar_type() == torch::kHalf && xh.is_contiguous() && xh.size(0) == x.size(0) && xh.size(1) == w.in,
+              "xh [M, in] fp16");
+  TORCH_CHECK(cnt.scalar_type() == torch::kInt32 && cnt.numel() >= (x.size(0) + 63) / 64, "cnt int32");
+  P::exl3d_rot_ahead(w, reinterpret_cast<const bf16*>(x.data_ptr()), int(x.size(0)), int(x.stride(0)),
+                     reinterpret_cast<half*>(xh.data_ptr()), cnt.data_ptr<int>(), cur());
+}
+#endif
 torch::Tensor rotate(torch::Tensor tr, torch::Tensor suh, torch::Tensor svh, torch::Tensor x) {
   const auto w = lin(tr, suh, svh);
   const int M = int(x.size(0));
@@ -252,6 +341,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("set_model", &set_model);
   m.def("force", &P::exl3_test_force);
   m.def("dk", &P::exl3_test_dk);
+#ifdef PLUS_EXL3_DK16
+  m.def("dk16", &P::exl3_test_dk16);
+#endif
   m.def("ws_bytes", &ws_bytes);
   m.def("into", &into);
   m.def("linear", &linear, py::arg("tr"), py::arg("suh"), py::arg("svh"), py::arg("x"), py::arg("kind"), py::arg("mode"),
@@ -259,6 +351,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("pair", &pair, py::arg("op"), py::arg("ta"), py::arg("tb"), py::arg("x"), py::arg("kind"),
         py::arg("y0") = py::none(), py::arg("ldy") = 0, py::arg("off") = 0);
   m.def("rotate", &rotate);
+  m.def("gemm_only", &gemm_only);
+  m.def("rot_into", &rot_into);
+  m.def("kinfo", &P::exl3d_kinfo);
+#ifdef PLUS_EXL3_PFA
+  m.def("rot_ahead", &rot_ahead);
+#endif
+#ifdef PLUS_EXL3_LINEAR_N
+  m.def("into_n", &into_n);
+  m.def("ws_bytes_n", &ws_bytes_n);
+#endif
 #ifdef EXL3D_Q8
   m.def("rotate8", &rotate8);
   m.def("q8_slabs", &P::exl3_test_q8);

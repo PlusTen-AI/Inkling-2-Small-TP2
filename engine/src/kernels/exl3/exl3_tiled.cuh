@@ -32,7 +32,33 @@ struct TArgs {
   int M, in, out, Tg;  // Tg = k tiles a group
   long long ks, bs;    // words between k tiles / between 128-column blocks (layout)
   int ldy = 0;         // y's row stride (elements)
+  const int* rdy = nullptr;  // P1321 ready mode: the call's 64-row blocks' rotation counters (p1321_pfa.cuh)
+  int need = 0;              // … the count a block's rows are complete at
 };
+
+// P1321 exl3_pfa (the prefill GEMMs' ready mode, p1321_pfa.cuh). rdy_form: the forms it builds the mode for (fewer
+// kernels to compile): K 4 … 6, y fp32 / bf16 (no fp32 accumulate). rdy_wait: the CTA's rows [m0, m0 + bm) wait for
+// their 64-row blocks' counters — thread 0 polls each (acquire, gpu scope) until it holds `need`, then the CTA's barrier
+// (the A loads are cp.async.cg: L2, after the acquire). rdy_done: the grid's last CTA waits for its PDL primary (the
+// rotation) to complete before it exits, so the GEMM's completion implies the rotation's
+constexpr bool rdy_form(int K, int OUT) { return K <= 6 && OUT != kAcc; }
+__device__ __forceinline__ void rdy_wait(const TArgs& a, int m0, int bm) {
+  if (threadIdx.x == 0) {
+    const int e = (min(m0 + bm, a.M) - 1) >> 6;
+    for (int rb = m0 >> 6; rb <= e; ++rb) {
+      int v;
+      for (;;) {
+        asm volatile("ld.acquire.gpu.global.s32 %0, [%1];\n" : "=r"(v) : "l"(a.rdy + rb) : "memory");
+        if (v >= a.need) break;
+        __nanosleep(200);
+      }
+    }
+  }
+  __syncthreads();
+}
+__device__ __forceinline__ void rdy_done() {
+  if (blockIdx.x == gridDim.x - 1 && threadIdx.x == 0) asm volatile("griddepcontrol.wait;\n" ::: "memory");
+}
 
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
   const uint32_t d = static_cast<uint32_t>(__cvta_generic_to_shared(dst));

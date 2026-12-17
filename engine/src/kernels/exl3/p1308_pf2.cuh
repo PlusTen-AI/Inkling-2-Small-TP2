@@ -49,9 +49,11 @@ __device__ __forceinline__ void mma0(float (&d)[4], const uint32_t (&a)[4], cons
       : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(0.f));
 }
 
-template <int K, int OUT, int BM, bool PDL>
+// RDY: P1321's ready mode (one grid, a programmatic dependent of the call's rotation: the CTA waits for its rows)
+template <int K, int OUT, int BM, bool PDL, bool RDY = false>
 __global__ void __launch_bounds__(NTH, MINB) kernel(TArgs a) {
-  if constexpr (PDL) pdl_wait(), pdl_launch();  // this slab's xh is complete; the next slab's rotation may start
+  if constexpr (PDL && !RDY) pdl_wait(), pdl_launch();  // this slab's xh is complete; the next slab's rotation may start
+  if constexpr (RDY) pdl_launch();
   using C = Lay<K, BM>;
   constexpr int TW = C::TW, NT = C::NT, KT = C::KT, ST = C::ST, MI = C::MI, LW = lane_words<K>();
   constexpr int ACH = BK / 8, BCH = NT * TW / 4;  // 16-B pieces: a row's chunk of xh / a k tile's NT trellis tiles
@@ -62,6 +64,7 @@ __global__ void __launch_bounds__(NTH, MINB) kernel(TArgs a) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int nkc = a.in / BK;
   const uint32_t* tb = a.t + size_t(nb) * a.bs;  // this column block's 8 tiles of a k tile are contiguous
+  if constexpr (RDY) tiled::rdy_wait(a, m0, BM);
 
   auto load = [&](int c, int slot) {
     unsigned char* st = sm + slot * C::STAGE;
@@ -157,6 +160,7 @@ __global__ void __launch_bounds__(NTH, MINB) kernel(TArgs a) {
       }
     }
   }
+  if constexpr (RDY) tiled::rdy_done();
 }
 
 template <int K, int OUT, int BM>
@@ -165,6 +169,9 @@ void set1() {
                                   Lay<K, BM>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, BM, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   Lay<K, BM>::SMEM));
+  if constexpr (tiled::rdy_form(K, OUT))  // P1321's ready mode (its forms only)
+    CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, BM, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    Lay<K, BM>::SMEM));
 }
 template <int K>
 void init_k() {
@@ -192,7 +199,7 @@ int slabs(int M, int nb, int BM) {
   return 1;
 }
 
-template <int K, int OUT, int BM, bool PDL>
+template <int K, int OUT, int BM, bool PDL, bool RDY = false>
 void gemm(const TArgs& a, cudaStream_t st) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3((a.out / 128) * cdiv(a.M, BM));
@@ -204,7 +211,7 @@ void gemm(const TArgs& a, cudaStream_t st) {
   at.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &at;
   cfg.numAttrs = PDL ? 1 : 0;
-  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, BM, PDL>, a));
+  CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, BM, PDL, RDY>, a));
 }
 
 template <int K, class XT, int OUT, int BM>
