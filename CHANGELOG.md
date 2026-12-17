@@ -2,6 +2,10 @@
 
 One line per change. The newest heading is the engine's version (shown on the server's banner and at `/version`).
 
+## 1.1.22 — 2026-12-17
+- common: OpenAI predicted outputs as a copy-draft source, measuring tools follow the served KV pool, EXL3 prefill / decode and vision attention options, the prefill fill_more and checkpoint-at-prefix hooks; outputs unchanged by default
+- image `ink2-plus:7e6a9c03` (the same Dockerfile, so the same tag; the engine is compiled again at the first start)
+
 ## 1.1.21 — 2026-12-15
 - drafting: one drafter rule for every temperature — P809 `spec_greedy` (greedy sequences cut by P684's stopping rule with the drafter's probability of its argmax, the same thresholds) is in, off by default until it is checked on the weights: the served rounds stay 1.1.20's (`decode.spec_solo` 4, greedy sequences `spec_fixed` 7)
 - the engine binding's `kv_dtype` default is `fp8`, as the served setting (the server, patch_check and the gate always pass it: no change in serving)

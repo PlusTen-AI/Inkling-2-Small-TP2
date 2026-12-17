@@ -1,5 +1,7 @@
-// q8_pf.cuh — the 8-bit prefill kinds (included by exl3_impl.cuh after p1314_pf3.cuh): kExl3Prefill8 (int8, policy Q8I)
-// and kExl3PrefillF8 (fp8 e4m3, Q8F), a prompt chunk under a model's prefill_8bit setting (lossy). The numerics are
+// q8_pf.cuh — the 8-bit prefill kinds (included by exl3_impl.cuh after p1314_pf3.cuh): kExl3Prefill8 (int8, policy Q8I),
+// kExl3PrefillF8 (fp8 e4m3, Q8F) and kExl3PrefillF8U (fp8, act_quant's UE8M0 scale a 32-block, Q8FU: blk_bytes'
+// kB 32 branch, the block-scale MMA summing in place — no per-128-block fmaf), a prompt chunk under a model's
+// prefill_8bit setting. The numerics are
 // fmt_exl3.cuh "8-bit forms", followed exactly — one template on the policy Q:
 //   operand (rot_kernel): per row and 128-block of k the fp32 x = H128(x_in · suh) · kHad (no fp16 step), amax over the
 //     block → Q::scale (inv, s), the lane's 4 values → Q::pack4 (each byte a function of its value alone, so packing
@@ -166,6 +168,11 @@ __global__ void __launch_bounds__(NTH, 1) kernel(A a) {
     uint32_t bc[2][2], bn[2][2];
     dec2(0, bc);
     Acc acc[MI][2][4];
+    uint32_t sw[Q::kB == 32 ? MI : 1];  // Q8FU: m16 tile i's A-row scale word (row g + 8·(lane & 1): mma_f8s's sfa)
+    if constexpr (Q::kB == 32) {
+#pragma unroll
+      for (int i = 0; i < MI; ++i) sw[i] = __float_as_uint(ssz[i * 16 + g + 8 * (lane & 1)].x);
+    }
 #pragma unroll
     for (int j = 0; j < KT / 2; ++j) {
       if (j + 1 < KT / 2) dec2(j + 1, bn);  // under this step's MMAs
@@ -175,7 +182,9 @@ __global__ void __launch_bounds__(NTH, 1) kernel(A a) {
         ldsm4(af, st + aoff(i * 16 + (lane & 15), 2 * j + (lane >> 4)));
 #pragma unroll
         for (int n = 0; n < 2; ++n) {
-          if (j == 0) {
+          if constexpr (Q::kB == 32) {
+            Q::mma_s(F[i][n], af, bc[n], sw[i] >> (8 * j), kUe8m0One);  // scaled in the MMA, summed in place
+          } else if (j == 0) {
             if constexpr (kI) mma8_m(acc[i][n], af, bc[n]);
             else Q::mma0(acc[i][n], af, bc[n]);
           } else {
@@ -188,17 +197,19 @@ __global__ void __launch_bounds__(NTH, 1) kernel(A a) {
         for (int n = 0; n < 2; ++n) bc[n][0] = bn[n][0], bc[n][1] = bn[n][1];
       }
     }
+    if constexpr (Q::kB != 32) {  // the block's sums into F (Q8FU: in the MMAs above)
 #pragma unroll
-    for (int i = 0; i < MI; ++i) {
-      const float s0 = ssz[i * 16 + g].x, s1 = ssz[i * 16 + g + 8].x;  // rows g, g + 8 of m16 tile i
+      for (int i = 0; i < MI; ++i) {
+        const float s0 = ssz[i * 16 + g].x, s1 = ssz[i * 16 + g + 8].x;  // rows g, g + 8 of m16 tile i
 #pragma unroll
-      for (int n = 0; n < 2; ++n)
+        for (int n = 0; n < 2; ++n)
 #pragma unroll
-        for (int e = 0; e < 4; ++e) {
-          const float s = e < 2 ? s0 : s1;
-          if constexpr (kI) F[i][n][e] = __fmaf_rn(s, __fsub_rn(__int_as_float(acc[i][n][e]), kMagicF), F[i][n][e]);
-          else F[i][n][e] = Q::blk(F[i][n][e], s, acc[i][n][e]);
-        }
+          for (int e = 0; e < 4; ++e) {
+            const float s = e < 2 ? s0 : s1;
+            if constexpr (kI) F[i][n][e] = __fmaf_rn(s, __fsub_rn(__int_as_float(acc[i][n][e]), kMagicF), F[i][n][e]);
+            else F[i][n][e] = Q::blk(F[i][n][e], s, acc[i][n][e]);
+          }
+      }
     }
   }
   cp_wait<0>();
@@ -229,6 +240,38 @@ __global__ void __launch_bounds__(NTH, 1) kernel(A a) {
   }
 }
 
+// One 128-block of the fp32 operand (lane: k = 4·lane + j) → this lane's 4 bytes in k order (Q::pack4), the block's
+// {s, zs} but zs (blk_zs, after the bytes' store: the order of before) and the lane's Σq. Q::kB 128 (Q8I / Q8F): one
+// scale over the warp's 128 values. Q::kB 32 (Q8FU, act_quant's block): a scale a 32-block (lanes 8i … 8i + 7: amax by
+// xor shuffles over the 8 lanes), the 4 UE8M0 bytes as one word in s (byte i = block i), zs 0.
+template <class Q>
+__device__ __forceinline__ uint32_t blk_bytes(const float (&v)[4], float2& sv, int& sum) {
+  const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+  float inv, s;
+  if constexpr (Q::kB == 32) {
+    uint32_t mb = __float_as_uint(m);  // |x| bits order as floats
+#pragma unroll
+    for (int o = 1; o < 8; o <<= 1) mb = max(mb, __shfl_xor_sync(0xffffffffu, mb, o));
+    Q::scale(__uint_as_float(mb), inv, s);
+    const uint32_t b = Q::pack4(v, inv, sum);
+    const uint32_t e = __float_as_uint(s) >> 23;
+    const uint32_t w = __shfl_sync(0xffffffffu, e, 0) | __shfl_sync(0xffffffffu, e, 8) << 8 |
+                       __shfl_sync(0xffffffffu, e, 16) << 16 | __shfl_sync(0xffffffffu, e, 24) << 24;
+    sv = make_float2(__uint_as_float(w), 0.f);
+    return b;
+  } else {
+    const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(m)));  // |x| bits order as floats
+    Q::scale(amax, inv, s);
+    const uint32_t b = Q::pack4(v, inv, sum);  // bytes of k = 4·lane + 0 … 3
+    sv = make_float2(s, 0.f);
+    return b;
+  }
+}
+template <class Q>
+__device__ __forceinline__ void blk_zs(float2& sv, int sum) {  // int8: zs = s · Σq over the warp
+  if constexpr (Q::kZ) sv.y = __fmul_rn(sv.x, float(__reduce_add_sync(0xffffffffu, sum)));
+}
+
 // The operand of rows [0, gridDim.y): xq (q8_slot order) and sz [in/128][ldsz]. In slab mode (launched as a
 // programmatic dependent of the previous slab's GEMM; x is older than both) it lets its GEMM launch at once and CTA
 // (0, 0) exits only after the previous GEMM (a GEMM's completion implies every earlier slab's).
@@ -246,21 +289,17 @@ __global__ void __launch_bounds__(128) rot_kernel(const XT* x, int ldx, const ha
     fwht128(v, lane);
 #pragma unroll
     for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], kHad);
-    const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-    const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(m)));  // |x| bits order as floats
-    float inv, s;
-    Q::scale(amax, inv, s);
+    float2 sv;
     int sum = 0;
-    const uint32_t b = Q::pack4(v, inv, sum);  // bytes of k = 4·lane + 0 … 3
+    const uint32_t b = blk_bytes<Q>(v, sv, sum);  // bytes of k = 4·lane + 0 … 3
     // q8_slot order: lane (G, t) stores storage word t of 16-group G, k = 2t + {0, 1, 8, 9}: bytes 2(t & 1) + {0, 1}
     // of lanes 4G + t / 2 and 4G + t / 2 + 2
     const int t = lane & 3, src = (lane & ~3) | (t >> 1);
     const uint32_t wa = __shfl_sync(0xffffffffu, b, src), wb = __shfl_sync(0xffffffffu, b, src + 2);
     *reinterpret_cast<uint32_t*>(xq + size_t(row) * in + blk * 128 + 4 * lane) =
         __byte_perm(wa, wb, (t & 1) ? 0x7632 : 0x5410);
-    float zs = 0.f;
-    if constexpr (Q::kZ) zs = __fmul_rn(s, float(__reduce_add_sync(0xffffffffu, sum)));
-    if (lane == 0) sz[size_t(blk) * ldsz + row] = make_float2(s, zs);
+    blk_zs<Q>(sv, sum);
+    if (lane == 0) sz[size_t(blk) * ldsz + row] = sv;
   }
   if (blockIdx.x == 0 && blockIdx.y == 0) pdl_wait();
 }
@@ -290,19 +329,15 @@ __global__ void __launch_bounds__(128) rot_rows_kernel(const XT* x, int ldx, con
   fwht128(v, lane);
 #pragma unroll
   for (int j = 0; j < 4; ++j) v[j] = __fmul_rn(v[j], kHad);
-  const float m = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-  const float amax = __uint_as_float(__reduce_max_sync(0xffffffffu, __float_as_uint(m)));
-  float inv, s;
-  Q::scale(amax, inv, s);
+  float2 sv;
   int sum = 0;
-  const uint32_t b = Q::pack4(v, inv, sum);
+  const uint32_t b = blk_bytes<Q>(v, sv, sum);
   const int t = lane & 3, src = (lane & ~3) | (t >> 1);
   const uint32_t wa = __shfl_sync(0xffffffffu, b, src), wb = __shfl_sync(0xffffffffu, b, src + 2);
   *reinterpret_cast<uint32_t*>(xq + size_t(row) * size_t(ldq) + blk * 128 + 4 * lane) =
       __byte_perm(wa, wb, (t & 1) ? 0x7632 : 0x5410);
-  float zs = 0.f;
-  if constexpr (Q::kZ) zs = __fmul_rn(s, float(__reduce_add_sync(0xffffffffu, sum)));
-  if (lane == 0) sz[size_t(row) * size_t(szr) + blk] = make_float2(s, zs);
+  blk_zs<Q>(sv, sum);
+  if (lane == 0) sz[size_t(row) * size_t(szr) + blk] = sv;
 }
 
 template <int K>
@@ -311,6 +346,8 @@ void init_k() {
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8F>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8I, QRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8F, QRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8FU>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
+  CUDA_CHECK(cudaFuncSetAttribute(kernel<K, Q8FU, QRows>, cudaFuncAttributeMaxDynamicSharedMemorySize, Lay<K>::SMEM));
 }
 void init() {
   static std::once_flag once;

@@ -34,10 +34,12 @@ struct Lay {
   static constexpr int SMEM = ST * STAGE > BM * PS * 4 ? ST * STAGE : BM * PS * 4;
 };
 
-// FOLD: S > 1; KF: groups end inside a chunk (fold checked after each k16 step); PDL: slab mode
-template <int K, int OUT, bool FOLD, bool KF, bool PDL>
+// FOLD: S > 1; KF: groups end inside a chunk (fold checked after each k16 step); PDL: slab mode; RDY: P1321's ready
+// mode (one grid, a programmatic dependent of the call's rotation: the CTA waits for its rows' counters)
+template <int K, int OUT, bool FOLD, bool KF, bool PDL, bool RDY = false>
 __global__ void __launch_bounds__(NTH, 2) kernel(TArgs a) {
-  if constexpr (PDL) pdl_wait(), pdl_launch();  // this slab's xh is complete; the next slab's rotation may start
+  if constexpr (PDL && !RDY) pdl_wait(), pdl_launch();  // this slab's xh is complete; the next slab's rotation may start
+  if constexpr (RDY) pdl_launch();
   using C = Lay<K>;
   constexpr int A_ST = C::A_ST, STAGE = C::STAGE, TW = 8 * K, LW = lane_words<K>(), CH = 8 * TW / 4;
   extern __shared__ __align__(128) unsigned char sm[];
@@ -47,6 +49,7 @@ __global__ void __launch_bounds__(NTH, 2) kernel(TArgs a) {
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t4 = lane & 3;
   const int nkc = a.in / BK;
   const uint32_t* tb = a.t + size_t(nb) * a.bs;  // this column block's 8 tiles of a k tile are contiguous
+  if constexpr (RDY) tiled::rdy_wait(a, m0, BM);
 
   auto load = [&](int c, int slot) {
     unsigned char* st = sm + slot * STAGE;
@@ -143,6 +146,7 @@ __global__ void __launch_bounds__(NTH, 2) kernel(TArgs a) {
     float v[4] = {u.x, u.y, u.z, u.w};
     finish_store<OUT>(v, lane, a.svh, col, a.y, size_t(m0 + r) * a.ldy + col);
   }
+  if constexpr (RDY) tiled::rdy_done();
 }
 
 // xh of rows [0, gridDim.y) (exl3_rotate's values). In slab mode (launched as a programmatic dependent of the previous
@@ -165,6 +169,9 @@ void set_smem() {
                                   Lay<K>::SMEM));
   CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, FOLD, KF, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                   Lay<K>::SMEM));
+  if constexpr (tiled::rdy_form(K, OUT))  // P1321's ready mode (its forms only)
+    CUDA_CHECK(cudaFuncSetAttribute(kernel<K, OUT, FOLD, KF, true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    Lay<K>::SMEM));
 }
 template <int K, int OUT>
 void init_o() {
@@ -196,7 +203,7 @@ int slabs(int M, int out) {
   return 1;
 }
 
-template <int K, int OUT, bool PDL>
+template <int K, int OUT, bool PDL, bool RDY = false>
 void gemm(const TArgs& a, int S, cudaStream_t st) {
   cudaLaunchConfig_t cfg = {};
   cfg.gridDim = dim3((a.out / 128) * cdiv(a.M, BM));
@@ -208,9 +215,9 @@ void gemm(const TArgs& a, int S, cudaStream_t st) {
   at.val.programmaticStreamSerializationAllowed = 1;
   cfg.attrs = &at;
   cfg.numAttrs = PDL ? 1 : 0;
-  if (S == 1) CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, false, false, PDL>, a));
-  else if (a.Tg % KT) CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, true, true, PDL>, a));
-  else CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, true, false, PDL>, a));
+  if (S == 1) CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, false, false, PDL, RDY>, a));
+  else if (a.Tg % KT) CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, true, true, PDL, RDY>, a));
+  else CUDA_CHECK(cudaLaunchKernelEx(&cfg, kernel<K, OUT, true, false, PDL, RDY>, a));
 }
 
 // The slab loop of the prefill kinds — P1304 here, P1308 (pf2) and P1314 (pf3) call it too: ns slabs of rs rows, slab

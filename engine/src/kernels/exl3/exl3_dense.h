@@ -17,8 +17,8 @@
 //   kExl3Dec (decode ≤ 16 rows, mid 17 … 128, any M of a verify / draft step): the k tiles cut into S = exl3_split(in,
 //     out) contiguous groups (shape only), one fp32 MMA chain a group over its k16 tiles ascending from +0, the groups
 //     summed v = G0, v += G1, … in order, then the output transform. Every dec kernel (fused, partial + finish, w2,
-//     mid, mid_fr, mid_tk, P1304's tiles, tiled) runs that chain: a row's bits never depend on M, the kernel or the
-//     other rows (batch invariant).
+//     mid, mid_fr, mid_tk, P1304's tiles, tiled, P1313's and P1324's turned-over MMA) runs that chain: a row's bits
+//     never depend on M, the kernel or the other rows (batch invariant).
 //   kExl3Prefill (prompt chunks): with a workspace, at any M, the prefill kernels — the wide shapes (in and out ≥ 3072,
 //     Exl3Model::pf2: HY4 P1308) under the prefill rule: per output and 64-k piece one 4-MMA chain from +0, the pieces
 //     summed in order in fp32 (deterministic, any chunk / row order gives the same row; not the dec bits); the other
@@ -46,11 +46,18 @@
 //   - P1313 (off by default; 1 … 64 rows of split shapes ≤ 8192 outputs, by its table): rows rotated once by a
 //     programmatic-dependent kernel, CTA = column block × group over all row tiles, the weight stream started before
 //     the wait with L2 bulk prefetches k rows ahead (DRAM never waits on registers or the rotation) (p1313_dk.cuh);
+//     P1319 (off by default) the same kernels by another table (any split shape ≤ 16384 outputs, any group size);
+//     P1320 (off by default) several linears of one bits as one launch of each (exl3_linear_n); P1324 (off by default)
+//     its calls of 17 … 24 rows with the MMA turned over (weights the A operand, 8 rows the B: 3 MMAs instead of 4);
 //   - 8-bit prefill kinds (q8_pf.cuh): P1314's CTA and warp shapes with mma.m16n8k32 s8 / e4m3 (2× the f16 rate on
 //     GB10), k chunks of one 128-block, the next k32 step's tiles decoded under the current MMAs, the quantization in
 //     row slabs under the GEMM; operand given (exl3_linear_q8): the GEMM alone, one launch;
 //   - prefill: 64 × 128 / 128 × 128 tiles, 3-stage cp.async rings, rotation in row slabs under the GEMM (P1304 /
 //     P1308); P1314 (off by default) P1304's chain in 128 × 128 CTAs of 128-row warps, 4 stages, cost-chosen slabs;
+//     P1321 (off by default) the rotation ahead of one GEMM grid instead of slabs — P1304's kernel for P1304 / P1314's
+//     shapes, P1308's for its own: a persistent rotation grid in row-block order counting finished 64-row blocks, the
+//     GEMM a programmatic dependent whose CTAs wait for their rows' counts (p1321_pfa.cuh; x bf16, K 4 … 6, y fp32 /
+//     bf16, ≥ 1600 rows or ≥ 1280 outputs) — the same chains, same bits;
 //   - PDL entry (Exl3Model::pdl: the weights requested before griddepcontrol.wait, x read / y written after it);
 //   - same-input pairs as one launch + finish epilogues (P1305 / P1306 / P1311: exl3_linear2 …);
 //   - graph-capturable: no host sync, no allocation, no global state written by a call (exl3_init() once before any
@@ -75,7 +82,10 @@ namespace PLUS_NS {
 // the step's kind: verify / draft / decode vs prompt chunk; kExl3Prefill8 / kExl3PrefillF8: a prompt chunk under the
 // model's prefill_8bit setting "int8" / "fp8" (lossy: 8-bit weights and activations, fmt_exl3.cuh "8-bit forms" Q8I /
 // Q8F; no engine passes them by default)
-enum Exl3Kind : int { kExl3Dec = 0, kExl3Prefill = 1, kExl3Prefill8 = 2, kExl3PrefillF8 = 3 };
+// kExl3PrefillF8U: the fp8 kind with DeepSeek's act_quant scale (Q8FU: a UE8M0 power-of-two scale a 32-block,
+// model.py:27 fp8_block_size = 32 — the official precision of DeepSeek-V4.1's linears; that engine's prompt chunks
+// under its prefill_8bit "fp8"; no other engine passes it)
+enum Exl3Kind : int { kExl3Dec = 0, kExl3Prefill = 1, kExl3Prefill8 = 2, kExl3PrefillF8 = 3, kExl3PrefillF8U = 4 };
 enum Exl3Cb : int { kExl3Mul1 = 2 };                     // exllamav3's codebook number (fmt_exl3.cuh exl3::kMul1)
 
 // One rank's slice of an EXL3 linear (K = in, N = out in the usual GEMM names; bits = the trellis' K).
@@ -106,7 +116,15 @@ struct Exl3Model {
   // off by default (no engine but the one that turns them on takes them; the bits stay the dec chain's / P1304's)
   bool dk = false;       // P1313 exl3_dk: dec kind 1 … 64 rows, split shapes ≤ 8192 outputs (its table): p1313_dk.cuh
   bool pf3 = false;      // P1314 exl3_pf3: prefill kind ≥ 128 rows, P1304's shapes: 128 × 128 CTAs of 128-row warps
+  bool dk2 = false;      // P1319 exl3_dk2: P1313's kernels at every split shape of ≤ 16384 outputs, any group size,
+                         //   1 … 64 rows (DeepSeek-V4.1's measured table) — instead of P1313's table
+  bool dkn = false;      // P1320 exl3_dkn: exl3_linear_n (up to 4 linears of one bits as one call through P1313's kernels)
+  bool dkt = false;      // P1324 exl3_dkt: P1313's calls of 17 … 24 rows with the MMA turned over (a weight tile the A
+                         //   operand, 8 rows the B operand: 3 MMAs a tile and k step instead of 4) — same bits
+  bool pfa = false;      // P1321 exl3_pfa: prefill kind, the rotation ahead of one GEMM grid (ready counters in ws)
+                         //   instead of row slabs — P1304's kernel (P1304 / P1314's shapes), P1308's (p1321_pfa.cuh)
 };
+#define PLUS_EXL3_PFA 1  // (tests/bind: a base library without Exl3Model::pfa)
 Exl3Model exl3_model();  // MODEL: kernels/exl3/exl3.cu (read at every launch: patch switches apply at once)
 
 constexpr int kExl3Fused = 16;   // rows of one fused-kernel CTA
@@ -116,7 +134,7 @@ constexpr int kExl3MidRows = 128;  // dec kind: the mid kernels up to this M (ab
 int exl3_split(int in, int out);
 // Workspace bytes for any call of up to M rows on w, any kind (reserve per stream at load: the max over the stream's
 // matrices at its largest M, whatever the switches; a call never allocates; the 8-bit kinds use M·in·(1 + 1/16) of the
-// prefill kinds' M·in·2). nullptr ws: the cluster kernel, dec bits.
+// prefill kinds' M·in·2 (+ P1321's ready counters, ≤ 256 + M/16 bytes)). nullptr ws: the cluster kernel, dec bits.
 size_t exl3_ws_bytes(const Exl3Lin& w, int M);
 size_t exl3_ws_bytes2(const Exl3Lin& a, const Exl3Lin& b, int M);  // a pair call (exl3_linear2 …)
 
@@ -155,6 +173,24 @@ bool exl3_linear_round(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx
 bool exl3_linear_acc_bf16(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, float* y, bf16* yb,
                           cudaStream_t s, void* ws, int ldy = 0);
 
+// P1320 exl3_dkn (dec kind, 1 … 64 rows): n ≤ 4 linears of the same bits, each on its own x (ldx) into its own y
+// (ldy, 0 = out; bf16 out), as one rotation launch, one GEMM grid and one finish launch through P1313's kernels
+// (p1313_dk.cuh run_n) — each y bitwise exl3_linear(*w, kExl3Dec, x, M, ldx, y, …, ldy) (the dec chain of its own
+// shape: same groups, same sums). E.g. the 4 wo_a group slices of a rank, the shared expert's w1 and w3 on one x.
+// false = not taken (switch off, prefill kind, no ws, a member outside P1313's shapes (S > 1, ≤ 16384 outputs) or of
+// other bits): nothing launched, the caller runs the members' exl3_linear calls. ws: exl3_ws_bytes_n of the members at
+// the call's M or more (0 when exl3_linear_n can never take them).
+#define PLUS_EXL3_LINEAR_N 1  // (tests/bind: a base library without exl3_linear_n)
+struct Exl3Call {
+  const Exl3Lin* w;
+  const bf16* x;
+  int ldx;
+  bf16* y;
+  int ldy;
+};
+bool exl3_linear_n(const Exl3Call* c, int n, int kind, int M, cudaStream_t s, void* ws);
+size_t exl3_ws_bytes_n(const Exl3Lin* const* w, int n, int M);
+
 // Shared-memory opt-ins of every kernel; call once before any graph capture (calls do it lazily too)
 void exl3_init();
 
@@ -168,8 +204,13 @@ void exl3_test_force(int mid_variant, int pf2_rows);
 // P1313's placement (tests; all the same bits): L2 prefetch k rows ahead; rot 0 its table, 1 / 2 every call of ≤ 64
 // rows of its shapes, the standard / LITE register config at one row tile
 void exl3_test_dk(int pfa, int rot);
+// P1324 (tests; all the same bits): the GEMM form of P1313's calls of 17 … 24 rows forced (0 the switch, 1 the row-tile
+// CTAs, 3 the turned-over MMA) and its register config (-1 the rule; 0 standard, 1 / 2 LITE at 5 / 6 CTAs an SM)
+#define PLUS_EXL3_DK16 1  // (tests/bind: a base library without P1324)
+void exl3_test_dk16(int form, int cfg);
 // The 8-bit kinds (tests): the operand of kind kExl3Prefill8 / kExl3PrefillF8 as the call computes it — xq [M, in]
-// bytes (int8 / e4m3, q8_slot order inside each 16-group), sz [in/128][M][2] fp32 {s, zs} (zs 0 for fp8); the row
+// bytes (int8 / e4m3, q8_slot order inside each 16-group), sz [in/128][M][2] fp32 {s, zs} (zs 0 for fp8; F8U: s holds
+// the block's four 32-block UE8M0 bytes as a uint32, byte i = k 32i … 32i + 31); the row
 // slab count forced (0 the estimate; every count the same bits)
 void exl3_rotate8(const Exl3Lin& w, int kind, const bf16* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s);
 void exl3_rotate8(const Exl3Lin& w, int kind, const float* x, int M, int ldx, uint8_t* xq, float* sz, cudaStream_t s);
